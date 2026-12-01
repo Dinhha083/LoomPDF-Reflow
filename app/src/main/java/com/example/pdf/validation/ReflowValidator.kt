@@ -42,7 +42,6 @@ data class ValidationReport(
   val totalBlocks: Int,
   val detectedEncodings: List<String>,
   val scannedOrNoisyPages: List<Int>,
-  val ocrProcessedPages: List<Int>,
   val unsupportedElements: List<String>,
   val warnings: List<String>,
   val checks: List<ValidationCheckResult>,
@@ -61,7 +60,6 @@ data class ValidationReport(
     root.put("totalBlocks", totalBlocks)
     root.put("detectedEncodings", JSONArray(detectedEncodings))
     root.put("scannedOrNoisyPages", JSONArray(scannedOrNoisyPages))
-    root.put("ocrProcessedPages", JSONArray(ocrProcessedPages))
     root.put("unsupportedElements", JSONArray(unsupportedElements))
     root.put("warnings", JSONArray(warnings))
 
@@ -89,7 +87,6 @@ data class ValidationReport(
     appendLine("Pages: $totalPages | Characters: $totalCharacters | Blocks: $totalBlocks")
     appendLine("Detected Encodings: ${detectedEncodings.joinToString(", ").ifEmpty { "None" }}")
     appendLine("Scanned / Noisy Pages: ${scannedOrNoisyPages.ifEmpty { listOf("None") }}")
-    appendLine("OCR Processed Pages: ${ocrProcessedPages.ifEmpty { listOf("None") }}")
     appendLine("Summary: $passCount PASS, $warningCount WARNING, $failCount FAIL")
     appendLine()
     for (c in checks) {
@@ -143,7 +140,6 @@ class ReflowValidator {
       totalBlocks = document.metadata.totalBlocks,
       detectedEncodings = document.metadata.detectedEncodings,
       scannedOrNoisyPages = scannedOrNoisy,
-      ocrProcessedPages = document.metadata.ocrProcessedPages,
       unsupportedElements = document.metadata.unsupportedElements,
       warnings = document.metadata.layoutWarnings,
       checks = listOf(testA, testB, testC, testD, testE, testF, testG),
@@ -213,10 +209,10 @@ class ReflowValidator {
       "Replacement chars (U+FFFD): clean=$cleanReplacementChars, total=$totalReplacementChars",
     )
     if (noisyPages.isNotEmpty()) {
-      details.add("Noisy scanned OCR overlay detected on pages $noisyPages (recommend ML Kit OCR or Original PDF mode).")
+      details.add("Noisy scanned overlay detected on pages $noisyPages (recommend Original PDF mode).")
     }
     if (scannedPages.isNotEmpty()) {
-      details.add("Image-only scanned pages awaiting OCR: $scannedPages.")
+      details.add("Image-only scanned pages (viewable in Original PDF mode): $scannedPages.")
     }
 
     val samples = cleanPages.take(2).flatMap { p ->

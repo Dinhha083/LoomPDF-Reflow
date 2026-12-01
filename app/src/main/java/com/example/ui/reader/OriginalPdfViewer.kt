@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -93,8 +92,8 @@ import com.example.R
 import com.example.pdf.data.AutoCropLevel
 import com.example.pdf.data.OriginalCropMode
 import com.example.pdf.data.OriginalScrollDirection
+import com.example.pdf.data.ResolvedPdfSource
 import com.example.ui.theme.LoomIcons
-import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -105,14 +104,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private class PooledPdfRenderer(file: File) {
+private class PooledPdfRenderer(context: Context, source: ResolvedPdfSource) {
   val mutex = Mutex()
-  val pfd: ParcelFileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-  val renderer: PdfRenderer = PdfRenderer(pfd)
+  val pfdHandle: ResolvedPdfSource.PfdHandle = requireNotNull(source.openSeekablePfd(context)) {
+    "Unable to open PDF descriptor for ${source.displayName}"
+  }
+  val renderer: PdfRenderer = PdfRenderer(pfdHandle.pfd)
 
   fun close() {
     runCatching { renderer.close() }
-    runCatching { pfd.close() }
+    runCatching { pfdHandle.close() }
   }
 }
 
@@ -131,7 +132,7 @@ internal fun isCenterScreenTap(offset: Offset, width: Float, height: Float): Boo
 
 @Composable
 fun OriginalPdfViewer(
-  file: File,
+  source: ResolvedPdfSource,
   currentPage: Int,
   totalPages: Int,
   scrollDirection: OriginalScrollDirection,
@@ -147,20 +148,21 @@ fun OriginalPdfViewer(
   onAutoCropLevelChange: (AutoCropLevel) -> Unit = {},
   onManualCropChange: (CropInsets) -> Unit,
   onToggleFullScreen: () -> Unit = {},
+  onRelinkRequested: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val sourceKey = "${source.documentId}|${source.uri}|${source.file?.absolutePath}|${source.cacheFingerprint}"
   val isLowRam = remember(context) {
     (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
   }
   val minZoom = if (twoColumnMode) 0.50f else 1.0f
 
-  var zoomScale by remember(file.absolutePath) { mutableFloatStateOf(1f) }
-  var panOffset by remember(file.absolutePath) { mutableStateOf(Offset.Zero) }
-  var activeColumnIndex by remember(file.absolutePath) { mutableIntStateOf(0) }
+  var zoomScale by remember(sourceKey) { mutableFloatStateOf(1f) }
+  var panOffset by remember(sourceKey) { mutableStateOf(Offset.Zero) }
+  var activeColumnIndex by remember(sourceKey) { mutableIntStateOf(0) }
   var isEditingCrop by remember { mutableStateOf(false) }
   var draftManualInsets by remember(manualCropInsets) { mutableStateOf(manualCropInsets.clamped()) }
-  var renderError by remember { mutableStateOf<String?>(null) }
   val coroutineScope = rememberCoroutineScope()
   val currentOnToggleFullScreen by rememberUpdatedState(onToggleFullScreen)
   val currentAutoCropLevel by rememberUpdatedState(autoCropLevel)
@@ -174,20 +176,26 @@ fun OriginalPdfViewer(
   }
 
   // Byte-budgeted LruCache keeps heap low on weak devices without recycling active Canvas bitmaps
-  val bitmapCache = remember(file.absolutePath, isLowRam) {
+  val bitmapCache = remember(sourceKey, isLowRam) {
     val budgetBytes = if (isLowRam) 10 * 1024 * 1024 else 24 * 1024 * 1024
     object : LruCache<Int, Bitmap>(budgetBytes) {
       override fun sizeOf(key: Int, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
   }
-  val rawAutoCropCache = remember(file.absolutePath) { mutableStateMapOf<Int, CropInsets>() }
-  val columnSplitCache = remember(file.absolutePath) { mutableStateMapOf<Int, Float>() }
+  val rawAutoCropCache = remember(sourceKey) { mutableStateMapOf<Int, CropInsets>() }
+  val columnSplitCache = remember(sourceKey) { mutableStateMapOf<Int, Float>() }
 
-  val pooledRenderer = remember(file.absolutePath) {
-    runCatching { PooledPdfRenderer(file) }.getOrNull()
+  val rendererInit = remember(sourceKey) {
+    try {
+      PooledPdfRenderer(context, source) to null
+    } catch (t: Throwable) {
+      null to (t.message ?: "Unable to open PDF renderer")
+    }
   }
+  val pooledRenderer = rendererInit.first
+  var renderError by remember(sourceKey) { mutableStateOf(rendererInit.second) }
 
-  DisposableEffect(file.absolutePath) {
+  DisposableEffect(sourceKey) {
     onDispose {
       bitmapCache.evictAll()
       rawAutoCropCache.clear()
@@ -211,7 +219,7 @@ fun OriginalPdfViewer(
 
     return try {
       val rendered = withContext(Dispatchers.IO) {
-        val holder = pooledRenderer ?: error("Unable to open PDF renderer")
+        val holder = pooledRenderer ?: error(rendererInit.second ?: "Unable to open PDF renderer")
         holder.mutex.withLock {
           val idx = (pageNumber - 1).coerceIn(0, (holder.renderer.pageCount - 1).coerceAtLeast(0))
           holder.renderer.openPage(idx).use { page ->
@@ -361,6 +369,7 @@ fun OriginalPdfViewer(
                 zoomScale = if (slotIdx == currentSlot) zoomScale else zoomScale.coerceAtMost(1f),
                 panOffset = if (slotIdx == currentSlot) panOffset else Offset.Zero,
                 renderError = renderError,
+                onRelinkRequested = onRelinkRequested,
                 loadPage = { loadRenderedPage(pageNum) },
                 onToggleDoubleTapZoom = {
                   if (zoomScale > 1.2f || zoomScale < 0.95f) {
@@ -514,6 +523,7 @@ fun OriginalPdfViewer(
               zoomScale = if (pageNum == currentPage) zoomScale else 1f,
               panOffset = if (pageNum == currentPage) panOffset else Offset.Zero,
               renderError = renderError,
+              onRelinkRequested = onRelinkRequested,
               loadPage = { loadRenderedPage(pageNum) },
               modifier = Modifier.fillMaxSize(),
             )
@@ -590,7 +600,6 @@ fun OriginalPdfViewer(
       }
     }
 
-    // Consolidated bottom dock: quick mode chips + page slider + page & zoom bar
     if (!isFullScreen) {
       val safeTotalPages = totalPages.coerceAtLeast(1)
       val totalColumnSlots = safeTotalPages * 2
@@ -888,6 +897,7 @@ private fun OriginalTwoColumnSlotCard(
   zoomScale: Float,
   panOffset: Offset,
   renderError: String?,
+  onRelinkRequested: (() -> Unit)?,
   loadPage: suspend () -> RenderedPageEntry?,
   onToggleDoubleTapZoom: () -> Unit,
   onNavigateColumnStep: (Int) -> Unit,
@@ -999,14 +1009,24 @@ private fun OriginalTwoColumnSlotCard(
         }
       }
     } else if (renderError != null) {
-      Text(
-        text = renderError,
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.error,
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
           .align(Alignment.Center)
           .padding(24.dp),
-      )
+      ) {
+        Text(
+          text = renderError,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.error,
+        )
+        if (onRelinkRequested != null) {
+          OutlinedButton(onClick = onRelinkRequested) {
+            Text(stringResource(R.string.action_reselect_pdf))
+          }
+        }
+      }
     } else {
       CircularProgressIndicator(
         modifier = Modifier
@@ -1110,6 +1130,7 @@ private fun OriginalSinglePageCard(
   zoomScale: Float,
   panOffset: Offset,
   renderError: String?,
+  onRelinkRequested: (() -> Unit)?,
   loadPage: suspend () -> RenderedPageEntry?,
   modifier: Modifier = Modifier,
 ) {
@@ -1146,12 +1167,22 @@ private fun OriginalSinglePageCard(
         }
       }
     } else if (renderError != null) {
-      Text(
-        text = renderError,
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.error,
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.padding(24.dp),
-      )
+      ) {
+        Text(
+          text = renderError,
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.error,
+        )
+        if (onRelinkRequested != null) {
+          OutlinedButton(onClick = onRelinkRequested) {
+            Text(stringResource(R.string.action_reselect_pdf))
+          }
+        }
+      }
     } else {
       CircularProgressIndicator(modifier = Modifier.size(36.dp))
     }
@@ -1280,7 +1311,6 @@ private fun CropEditorView(
       )
     }
 
-    // Visual preview box with interactive edge drag crop rectangle (in manual mode) or live auto preview
     BoxWithConstraints(
       modifier = Modifier
         .weight(1f)

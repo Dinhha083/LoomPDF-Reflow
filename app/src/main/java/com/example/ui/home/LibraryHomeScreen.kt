@@ -27,7 +27,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,14 +45,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.pdf.data.PdfFileImporter
+import com.example.pdf.data.DocumentAccessStatus
+import com.example.pdf.data.PdfDocumentManager
 import com.example.pdf.data.RecentDocumentRecord
 import com.example.ui.theme.LoomIcons
 
@@ -61,14 +60,16 @@ import com.example.ui.theme.LoomIcons
 @Composable
 fun LibraryHomeScreen(
   recentDocuments: List<RecentDocumentRecord>,
+  cacheStats: PdfDocumentManager.CacheStorageStats = PdfDocumentManager.CacheStorageStats(0L, 0L),
   onPickPdfClick: () -> Unit,
   onOpenRecentDocument: (RecentDocumentRecord) -> Unit,
-  onDeleteRecentDocument: (RecentDocumentRecord, Boolean) -> Unit = { _, _ -> },
+  onRelinkRecentDocument: (RecentDocumentRecord) -> Unit = {},
+  onDeleteRecentDocument: (RecentDocumentRecord) -> Unit = {},
+  onClearCache: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var pendingDeleteRecord by remember { mutableStateOf<RecentDocumentRecord?>(null) }
-  var deleteLocalFileChecked by remember { mutableStateOf(false) }
-  val context = LocalContext.current
+
   Scaffold(
     modifier = modifier.fillMaxSize(),
     contentWindowInsets = WindowInsets.safeDrawing,
@@ -112,12 +113,43 @@ fun LibraryHomeScreen(
         }
 
         item {
-          Text(
-            text = stringResource(R.string.recent_documents_title),
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.padding(top = 4.dp),
-          )
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = stringResource(R.string.recent_documents_title),
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onBackground,
+            )
+            if (cacheStats.totalCacheBytes > 0L) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Text(
+                  text = "Cache ${PdfDocumentManager.formatByteSize(cacheStats.totalCacheBytes)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                  onClick = onClearCache,
+                  contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                  modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("clear_cache_button"),
+                ) {
+                  Text(
+                    text = stringResource(R.string.action_clear_cache),
+                    style = MaterialTheme.typography.labelSmall,
+                  )
+                }
+              }
+            }
+          }
         }
 
         if (recentDocuments.isEmpty()) {
@@ -129,10 +161,8 @@ fun LibraryHomeScreen(
             RecentDocumentCard(
               record = doc,
               onClick = { onOpenRecentDocument(doc) },
-              onDeleteClick = {
-                deleteLocalFileChecked = false
-                pendingDeleteRecord = doc
-              },
+              onRelinkClick = { onRelinkRecentDocument(doc) },
+              onDeleteClick = { pendingDeleteRecord = doc },
             )
           }
         }
@@ -142,49 +172,22 @@ fun LibraryHomeScreen(
 
   val deleteTarget = pendingDeleteRecord
   if (deleteTarget != null) {
-    val isAppManaged = PdfFileImporter.isAppManagedPdfFile(context, deleteTarget.filePath)
-    val canOfferLocalFileDelete = !isAppManaged && !deleteTarget.isDebugAsset &&
-      java.io.File(deleteTarget.filePath).let { it.exists() && it.canWrite() }
     AlertDialog(
       onDismissRequest = { pendingDeleteRecord = null },
       modifier = Modifier.testTag("delete_recent_dialog"),
       title = { Text(stringResource(R.string.delete_recent_dialog_title)) },
       text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Text(
-            text = stringResource(
-              if (isAppManaged) R.string.delete_recent_dialog_body_managed else R.string.delete_recent_dialog_body_external,
-              deleteTarget.displayName,
-            ),
-            style = MaterialTheme.typography.bodyMedium,
-          )
-          if (canOfferLocalFileDelete) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clickable { deleteLocalFileChecked = !deleteLocalFileChecked },
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Checkbox(
-                checked = deleteLocalFileChecked,
-                onCheckedChange = { deleteLocalFileChecked = it },
-                modifier = Modifier.testTag("delete_local_file_checkbox"),
-              )
-              Text(
-                text = stringResource(R.string.delete_local_file_option),
-                style = MaterialTheme.typography.bodySmall,
-              )
-            }
-          }
-        }
+        Text(
+          text = stringResource(R.string.delete_recent_dialog_body, deleteTarget.displayName),
+          style = MaterialTheme.typography.bodyMedium,
+        )
       },
       confirmButton = {
         Button(
           onClick = {
             val target = deleteTarget
-            val removeFile = deleteLocalFileChecked
             pendingDeleteRecord = null
-            onDeleteRecentDocument(target, removeFile)
+            onDeleteRecentDocument(target)
           },
           colors = ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.error,
@@ -290,63 +293,129 @@ private fun HeroReaderCard(onPickPdfClick: () -> Unit) {
 private fun RecentDocumentCard(
   record: RecentDocumentRecord,
   onClick: () -> Unit,
+  onRelinkClick: () -> Unit,
   onDeleteClick: () -> Unit,
 ) {
+  val isAccessible = record.accessStatus == DocumentAccessStatus.ACCESSIBLE
   Card(
     shape = RoundedCornerShape(16.dp),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+    border = BorderStroke(
+      1.dp,
+      if (isAccessible) {
+        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+      } else {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+      },
+    ),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
     modifier = Modifier
       .fillMaxWidth()
       .clickable(onClick = onClick)
       .testTag("recent_doc_${record.documentId}"),
   ) {
-    Row(
+    Column(
       modifier = Modifier
         .fillMaxWidth()
         .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        modifier = Modifier.size(44.dp),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        Box(contentAlignment = Alignment.Center) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = if (isAccessible) {
+            MaterialTheme.colorScheme.primaryContainer
+          } else {
+            MaterialTheme.colorScheme.errorContainer
+          },
+          modifier = Modifier.size(44.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = if (isAccessible) LoomIcons.Description else LoomIcons.WarningAmber,
+              contentDescription = null,
+              tint = if (isAccessible) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+              } else {
+                MaterialTheme.colorScheme.onErrorContainer
+              },
+            )
+          }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = record.displayName,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Spacer(Modifier.height(2.dp))
+          val sizeLabel = record.sizeBytes?.takeIf { it > 0L }
+            ?.let { " • ${PdfDocumentManager.formatByteSize(it)}" }
+            .orEmpty()
+          Text(
+            text = "Page ${record.lastPage} of ${record.pageCount}$sizeLabel",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        IconButton(
+          onClick = onDeleteClick,
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag("delete_recent_${record.documentId}"),
+        ) {
           Icon(
-            imageVector = LoomIcons.Description,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+            imageVector = LoomIcons.DeleteOutline,
+            contentDescription = "${stringResource(R.string.action_delete_recent)}: ${record.displayName}",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
       }
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = record.displayName,
-          style = MaterialTheme.typography.titleSmall,
-          fontWeight = FontWeight.SemiBold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-          text = "Page ${record.lastPage} of ${record.pageCount}",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-      IconButton(
-        onClick = onDeleteClick,
-        modifier = Modifier
-          .minimumInteractiveComponentSize()
-          .testTag("delete_recent_${record.documentId}"),
-      ) {
-        Icon(
-          imageVector = LoomIcons.DeleteOutline,
-          contentDescription = "${stringResource(R.string.action_delete_recent)}: ${record.displayName}",
-          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+
+      if (!isAccessible) {
+        Spacer(Modifier.height(6.dp))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(end = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = stringResource(
+              if (record.accessStatus == DocumentAccessStatus.PERMISSION_REVOKED) {
+                R.string.status_permission_revoked
+              } else {
+                R.string.status_file_missing
+              },
+            ),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(
+            onClick = onRelinkClick,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .testTag("reselect_recent_${record.documentId}"),
+          ) {
+            Icon(
+              imageVector = LoomIcons.Refresh,
+              contentDescription = null,
+              modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+              text = stringResource(R.string.action_reselect_pdf),
+              style = MaterialTheme.typography.labelSmall,
+            )
+          }
+        }
       }
     }
   }

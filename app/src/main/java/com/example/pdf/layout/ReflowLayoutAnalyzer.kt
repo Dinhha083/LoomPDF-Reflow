@@ -4,6 +4,7 @@ import com.example.pdf.extraction.ExtractedRawImage
 import com.example.pdf.extraction.LinkAnnotationInfo
 import com.example.pdf.extraction.RawGlyph
 import com.example.pdf.extraction.RawPageExtraction
+import com.example.pdf.extraction.TextLayerQualityAnalyzer
 import com.example.pdf.extraction.VectorLine
 import com.example.pdf.extraction.VectorTextLabel
 import com.example.pdf.extraction.VietnameseEncodingDecoder
@@ -16,9 +17,6 @@ import com.example.pdf.model.ReflowListItem
 import com.example.pdf.model.ReflowPage
 import com.example.pdf.model.ReflowTableData
 import com.example.pdf.model.ReflowTextStyle
-import com.example.pdf.model.TextLayerSelectionDecision
-import com.example.pdf.ocr.NormalizedTextLine
-import com.example.pdf.ocr.OcrTextVerifier
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -86,23 +84,6 @@ private data class VisualLine(
 
 class ReflowLayoutAnalyzer {
 
-  fun extractNormalizedLines(rawPage: RawPageExtraction): List<NormalizedTextLine> {
-    val nonWhitespaceGlyphs = rawPage.glyphs.filter { it.rawText.isNotBlank() }
-    if (nonWhitespaceGlyphs.isEmpty()) return emptyList()
-    val encodings = linkedSetOf<String>()
-    val runs = buildAndDecodeRuns(rawPage.glyphs, encodings, rawPage.isOcrSource)
-    val visualLines = reconstructVisualLines(runs, rawPage.isOcrSource)
-    return visualLines.mapNotNull { vl ->
-      val text = vl.fullText
-      if (text.isBlank()) return@mapNotNull null
-      NormalizedTextLine(
-        text = text,
-        bounds = ReflowBoundingBox(vl.left, vl.top, vl.right, vl.bottom),
-        baselineY = vl.baselineY,
-      )
-    }
-  }
-
   fun analyzePage(rawPage: RawPageExtraction, startCharOffset: Int): PageAnalysisResult {
     val warnings = rawPage.warnings.toMutableList()
     val encodings = linkedSetOf<String>()
@@ -113,7 +94,6 @@ class ReflowLayoutAnalyzer {
         (rawPage.imageCount > 0 && rawPage.imageCoverageRatio >= 0.25f)
       val source = if (isScanned) PageTextSource.SCANNED_IMAGE_ONLY else PageTextSource.EMPTY
       val classification = if (isScanned) PdfPageClassification.SCANNED_IMAGE_ONLY else PdfPageClassification.EMPTY
-      val decision = if (isScanned) TextLayerSelectionDecision.SCANNED_NO_TEXT else TextLayerSelectionDecision.EMBEDDED_TEXT_NO_SCAN
       if (isScanned) {
         warnings.add(
           "Page ${rawPage.pageNumber}: Scanned image page detected (no embedded text layer; ${(rawPage.imageCoverageRatio * 100).toInt()}% image coverage).",
@@ -133,7 +113,6 @@ class ReflowLayoutAnalyzer {
           imageCoverageRatio = rawPage.imageCoverageRatio,
           warnings = warnings,
           pageClassification = classification,
-          selectionDecision = decision,
         ),
         encodings = encodings,
         hasMultiColumn = false,
@@ -142,8 +121,8 @@ class ReflowLayoutAnalyzer {
       )
     }
 
-    val runs = buildAndDecodeRuns(rawPage.glyphs, encodings, rawPage.isOcrSource)
-    val visualLines = reconstructVisualLines(runs, rawPage.isOcrSource)
+    val runs = buildAndDecodeRuns(rawPage.glyphs, encodings)
+    val visualLines = reconstructVisualLines(runs)
     if (visualLines.isEmpty()) {
       return PageAnalysisResult(
         page = ReflowPage(
@@ -389,8 +368,7 @@ class ReflowLayoutAnalyzer {
         readingOrder = index + 1,
         style = draft.style,
         sourcePage = rawPage.pageNumber,
-        textSource = if (rawPage.isOcrSource) PageTextSource.OCR_GENERATED else PageTextSource.EMBEDDED_PDF,
-        ocrConfidence = null,
+        textSource = PageTextSource.EMBEDDED_PDF,
         headingLevel = draft.headingLevel,
         listItems = draft.listItems,
         tableData = draft.tableData,
@@ -405,23 +383,11 @@ class ReflowLayoutAnalyzer {
     }
 
     val rawText = blocks.joinToString("\n") { it.text }
-    val noisyScanOverlay = if (rawPage.isOcrSource) {
-      false
-    } else {
-      detectNoisyScanOcrOverlay(rawPage, rawText, visualLines)
-    }
+    val noisyScanOverlay = detectNoisyScanOcrOverlay(rawPage, rawText, visualLines)
     if (noisyScanOverlay) {
       warnings.add(
-        "Page ${rawPage.pageNumber}: Full-page scanned image (${(rawPage.imageCoverageRatio * 100).toInt()}%) with low-quality embedded OCR layer; re-running on-device OCR or viewing Original PDF is recommended.",
+        "Page ${rawPage.pageNumber}: Full-page scanned image (${(rawPage.imageCoverageRatio * 100).toInt()}%) with low-quality embedded text layer; viewing Original PDF mode is recommended.",
       )
-    }
-
-    val defaultDecision = when {
-      rawPage.isOcrSource -> TextLayerSelectionDecision.IMAGE_OCR_FROM_SCAN_ONLY
-      rawPage.pageClassification == PdfPageClassification.SCANNED_WITH_OCR_LAYER ||
-        rawPage.pageClassification == PdfPageClassification.FULL_PAGE_IMAGE_WITH_OCR_OVERLAY ->
-        TextLayerSelectionDecision.EMBEDDED_OCR_UNVERIFIED
-      else -> TextLayerSelectionDecision.EMBEDDED_TEXT_NO_SCAN
     }
 
     val flowchartHint = diagramRegions.isNotEmpty() || (rawPage.rectBoxes.size >= 6 && tableRegions.isEmpty())
@@ -432,14 +398,13 @@ class ReflowLayoutAnalyzer {
         widthPt = rawPage.widthPt,
         heightPt = rawPage.heightPt,
         blocks = blocks,
-        textSource = if (rawPage.isOcrSource) PageTextSource.OCR_GENERATED else PageTextSource.EMBEDDED_PDF,
+        textSource = PageTextSource.EMBEDDED_PDF,
         rawText = rawText,
         hasImages = rawPage.imageCount > 0 || diagramRegions.isNotEmpty(),
         imageCoverageRatio = rawPage.imageCoverageRatio,
         isScannedWithNoisyText = noisyScanOverlay,
         warnings = warnings,
         pageClassification = rawPage.pageClassification,
-        selectionDecision = defaultDecision,
       ),
       encodings = encodings,
       hasMultiColumn = finalColumnAnalysis.hasMultiColumn,
@@ -469,7 +434,7 @@ class ReflowLayoutAnalyzer {
     val tokens = allTokens.filter { it.length >= 2 }
     if (tokens.isEmpty()) return true
 
-    val garbledTokens = tokens.count { tok -> OcrTextVerifier.isGarbledToken(tok) }
+    val garbledTokens = tokens.count { tok -> TextLayerQualityAnalyzer.isGarbledToken(tok) }
     val garbleRatio = garbledTokens.toFloat() / tokens.size.toFloat()
 
     // Check fragmented 1-char OCR artifacts (common when OCR splits words into stray glyphs)
@@ -497,7 +462,6 @@ class ReflowLayoutAnalyzer {
   private fun buildAndDecodeRuns(
     glyphs: List<RawGlyph>,
     encodingsOut: MutableSet<String>,
-    isOcrSource: Boolean = false,
   ): List<DecodedRun> {
     if (glyphs.isEmpty()) return emptyList()
 
@@ -510,8 +474,8 @@ class ReflowLayoutAnalyzer {
         rawRuns.add(mutableListOf(g))
       } else {
         val last = current.last()
-        val lineTol = if (isOcrSource) max(3.5f, last.fontSizePt * 0.45f) else max(2.5f, last.fontSizePt * 0.35f)
-        val fontTol = if (isOcrSource) 2.2f else 1.2f
+        val lineTol = max(2.5f, last.fontSizePt * 0.35f)
+        val fontTol = 1.2f
         val sameLine = abs(g.baselineY - last.baselineY) <= lineTol
         val sameFont = g.fontName == last.fontName && abs(g.fontSizePt - last.fontSizePt) <= fontTol
         val gap = g.left - last.right
@@ -536,11 +500,7 @@ class ReflowLayoutAnalyzer {
         if (prev != null) {
           val gap = g.left - prev.right
           val isCombining = VietnameseEncodingDecoder.isCombiningOnly(g.rawText)
-          val spaceGapThreshold = if (isOcrSource) {
-            min(prev.spaceWidth * 0.30f, 1.2f)
-          } else {
-            max(prev.spaceWidth * 0.42f, prev.fontSizePt * 0.14f)
-          }
+          val spaceGapThreshold = max(prev.spaceWidth * 0.42f, prev.fontSizePt * 0.14f)
           if (!isCombining &&
             gap > spaceGapThreshold &&
             !sb.endsWith(" ") &&
@@ -553,16 +513,7 @@ class ReflowLayoutAnalyzer {
         prev = g
       }
       val first = trimmedGroup.first()
-      val decoded: String
-      val encodingName: String
-      if (isOcrSource) {
-        decoded = VietnameseEncodingDecoder.normalizeUnicodeNfc(sb.toString())
-        encodingName = "MLKit-OCR"
-      } else {
-        val res = VietnameseEncodingDecoder.decodeIfNeeded(sb.toString(), first.fontName)
-        decoded = res.first
-        encodingName = res.second
-      }
+      val (decoded, encodingName) = VietnameseEncodingDecoder.decodeIfNeeded(sb.toString(), first.fontName)
       if (encodingName != "empty" && decoded.isNotBlank()) {
         encodingsOut.add(encodingName)
       }
@@ -586,10 +537,7 @@ class ReflowLayoutAnalyzer {
     }
   }
 
-  private fun reconstructVisualLines(
-    runs: List<DecodedRun>,
-    isOcrSource: Boolean = false,
-  ): List<VisualLine> {
+  private fun reconstructVisualLines(runs: List<DecodedRun>): List<VisualLine> {
     if (runs.isEmpty()) return emptyList()
     val sorted = runs.sortedWith(compareBy<DecodedRun> { it.baselineY }.thenBy { it.left })
     val lines = mutableListOf<VisualLine>()
@@ -608,11 +556,7 @@ class ReflowLayoutAnalyzer {
         } else {
           val prev = accRuns.last()
           val gap = run.left - prev.right
-          val segmentSplitThreshold = if (isOcrSource) {
-            max(prev.fontSizePt * 1.35f, 12f)
-          } else {
-            max(prev.fontSizePt * 1.45f, 14f)
-          }
+          val segmentSplitThreshold = max(prev.fontSizePt * 1.45f, 14f)
           if (gap > segmentSplitThreshold) {
             segments.add(mergeRunsToSegment(accRuns))
             accRuns = mutableListOf(run)
@@ -636,7 +580,7 @@ class ReflowLayoutAnalyzer {
     }
 
     for (run in sorted) {
-      val tol = if (isOcrSource) max(3.5f, run.fontSizePt * 0.45f) else max(3.0f, run.fontSizePt * 0.42f)
+      val tol = max(3.0f, run.fontSizePt * 0.42f)
       if (abs(run.baselineY - currentBaseline) <= tol) {
         currentLineRuns.add(run)
         currentBaseline = currentLineRuns.map { it.baselineY }.average().toFloat()

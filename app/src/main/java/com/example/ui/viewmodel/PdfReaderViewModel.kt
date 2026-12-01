@@ -7,26 +7,25 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.pdf.data.AutoCropLevel
 import com.example.pdf.data.BackgroundColorSwatch
+import com.example.pdf.data.DocumentAccessStatus
 import com.example.pdf.data.DocumentReadingPosition
-import com.example.pdf.data.InAppPdfBrowser
-import com.example.pdf.data.InAppPdfItem
 import com.example.pdf.data.OriginalCropMode
 import com.example.pdf.data.OriginalScrollDirection
 import com.example.pdf.data.PdfDocumentCache
-import com.example.pdf.data.PdfFileImporter
+import com.example.pdf.data.PdfDocumentManager
 import com.example.pdf.data.ReaderFontFamily
 import com.example.pdf.data.ReaderPaginationMode
 import com.example.pdf.data.ReaderThemeMode
 import com.example.pdf.data.ReaderViewMode
 import com.example.pdf.data.ReadingPreferencesRepository
 import com.example.pdf.data.RecentDocumentRecord
+import com.example.pdf.data.ReflowDiskCache
 import com.example.pdf.data.ReflowReadingPreferences
 import com.example.pdf.data.ResolvedPdfSource
-import com.example.pdf.data.TextColorSwatch
+import com.example.pdf.data.db.LoomPdfDatabase
+import com.example.pdf.data.db.RecentDocumentsRepository
 import com.example.pdf.extraction.PdfBoxExtractor
 import com.example.pdf.model.ReflowDocument
-import com.example.pdf.ocr.OcrProgress
-import com.example.pdf.ocr.PdfOcrProcessor
 import com.example.pdf.validation.ReflowValidator
 import com.example.ui.reader.CropInsets
 import java.io.File
@@ -38,10 +37,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+data class ReflowSearchMatch(
+  val pageNumber: Int,
+  val blockId: String,
+  val matchStart: Int,
+  val matchLength: Int,
+)
 
 data class ReaderUiState(
   val source: ResolvedPdfSource? = null,
@@ -52,8 +60,6 @@ data class ReaderUiState(
   val extractionCurrentPage: Int = 0,
   val extractionTotalPages: Int = 0,
   val viewMode: ReaderViewMode = ReaderViewMode.REFLOW,
-  val ocrProgress: OcrProgress? = null,
-  val ocrErrorMessage: String? = null,
   val currentPage: Int = 1,
   val activeBlockId: String? = null,
   val restoredScrollBlockId: String? = null,
@@ -61,6 +67,11 @@ data class ReaderUiState(
   val restoredScrollOffsetPx: Int = 0,
   val scrollSyncNonce: Int = 0,
   val errorMessage: String? = null,
+  val errorAccessStatus: DocumentAccessStatus = DocumentAccessStatus.ACCESSIBLE,
+  val isSearchOpen: Boolean = false,
+  val searchQuery: String = "",
+  val searchMatches: List<ReflowSearchMatch> = emptyList(),
+  val activeSearchMatchIndex: Int = -1,
 ) {
   val isReflowMode: Boolean get() = viewMode == ReaderViewMode.REFLOW
 }
@@ -69,104 +80,85 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
 
   private val appContext: Context = application.applicationContext
   private val prefsRepo = ReadingPreferencesRepository(appContext)
-  private val ocrProcessor by lazy { PdfOcrProcessor() }
-  private val extractor by lazy { PdfBoxExtractor(ocrProcessor = ocrProcessor) }
+  private val recentRepo = RecentDocumentsRepository(
+    LoomPdfDatabase.getInstance(appContext).recentDocumentDao(),
+  )
+  private val extractor by lazy { PdfBoxExtractor() }
 
-  val preferences: StateFlow<ReflowReadingPreferences> = prefsRepo.preferencesFlow.stateIn(
+  private val _activeDocumentPrefs = MutableStateFlow<ReflowReadingPreferences?>(null)
+
+  val preferences: StateFlow<ReflowReadingPreferences> = combine(
+    prefsRepo.preferencesFlow,
+    _activeDocumentPrefs,
+  ) { globalPrefs, docPrefs ->
+    docPrefs ?: globalPrefs
+  }.stateIn(
     scope = viewModelScope,
-    started = SharingStarted.WhileSubscribed(5000),
+    started = SharingStarted.Eagerly,
     initialValue = ReflowReadingPreferences(),
   )
 
-  val recentDocuments: StateFlow<List<RecentDocumentRecord>> = prefsRepo.recentDocumentsFlow.stateIn(
+  val recentDocuments: StateFlow<List<RecentDocumentRecord>> = recentRepo.recentDocumentsFlow.stateIn(
     scope = viewModelScope,
-    started = SharingStarted.WhileSubscribed(5000),
+    started = SharingStarted.Eagerly,
     initialValue = emptyList(),
   )
 
   private val _readerState = MutableStateFlow(ReaderUiState())
   val readerState: StateFlow<ReaderUiState> = _readerState.asStateFlow()
 
-  private val _inAppPdfItems = MutableStateFlow<List<InAppPdfItem>>(emptyList())
-  val inAppPdfItems: StateFlow<List<InAppPdfItem>> = _inAppPdfItems.asStateFlow()
-
-  private val _isScanningPdfs = MutableStateFlow(false)
-  val isScanningPdfs: StateFlow<Boolean> = _isScanningPdfs.asStateFlow()
-
-  private val _storageStats = MutableStateFlow(PdfFileImporter.AppStorageStats(0L, 0L, 0))
-  val storageStats: StateFlow<PdfFileImporter.AppStorageStats> = _storageStats.asStateFlow()
+  private val _cacheStats = MutableStateFlow(PdfDocumentManager.CacheStorageStats(0L, 0L))
+  val cacheStats: StateFlow<PdfDocumentManager.CacheStorageStats> = _cacheStats.asStateFlow()
 
   private var loadJob: Job? = null
   private var batchLoadJob: Job? = null
-  private var ocrJob: Job? = null
-  private var scanJob: Job? = null
   private var activeSession: PdfBoxExtractor.PdfExtractionSession? = null
 
-  fun refreshInAppPdfList(additionalSearchDirs: List<File> = emptyList()) {
-    scanJob?.cancel()
-    scanJob = viewModelScope.launch {
-      _isScanningPdfs.value = true
-      try {
-        val items = InAppPdfBrowser.scanAvailablePdfs(
-          context = appContext,
-          recentDocuments = recentDocuments.value,
-          additionalSearchDirs = additionalSearchDirs,
-        )
-        _inAppPdfItems.value = items
-        _storageStats.value = withContext(Dispatchers.IO) {
-          PdfFileImporter.calculateStorageStats(appContext)
+  init {
+    viewModelScope.launch(Dispatchers.IO) {
+      PdfDocumentManager.cleanupLegacyImportedPdfs(appContext)
+      val legacyDocs = prefsRepo.drainLegacyRecentDocuments()
+      recentRepo.migrateLegacyIfEmpty(legacyDocs)
+      PdfDocumentManager.pruneCaches(appContext, keepDocumentId = _readerState.value.source?.documentId)
+      _cacheStats.value = PdfDocumentManager.calculateCacheStats(appContext)
+      refreshRecentAccessStatuses()
+    }
+  }
+
+  suspend fun refreshRecentAccessStatuses() {
+    withContext(Dispatchers.IO) {
+      val records = recentRepo.getAllSnapshot()
+      for (record in records) {
+        val status = PdfDocumentManager.probeRecordAccess(appContext, record)
+        if (status != record.accessStatus) {
+          recentRepo.updateAccessStatus(record.documentId, status)
         }
-      } finally {
-        _isScanningPdfs.value = false
       }
     }
   }
 
-  fun openInAppPdfItem(item: InAppPdfItem) {
-    val file = item.file
-    if (file != null && file.exists() && file.canRead()) {
-      val docId = item.existingDocumentId
-        ?: "local_${file.absolutePath.hashCode().toUInt().toString(16)}"
-      openLocalPdfFile(
-        file = file,
-        displayName = item.displayName,
-        documentId = docId,
-      )
-    } else if (item.contentUri != null) {
-      openPdfFromUri(item.contentUri)
-    }
-  }
-
-  fun deleteRecentDocument(record: RecentDocumentRecord, deleteLocalFile: Boolean = false) {
+  fun deleteRecentDocument(record: RecentDocumentRecord) {
     viewModelScope.launch {
       if (_readerState.value.source?.documentId == record.documentId) {
         closeCurrentDocument()
       }
-      prefsRepo.removeRecentDocument(record.documentId)
-      val remainingPaths = recentDocuments.value
-        .filterNot { it.documentId == record.documentId }
-        .map { it.filePath }
-        .toSet()
-      withContext(Dispatchers.IO) {
-        PdfFileImporter.deleteDocumentStorage(
-          context = appContext,
-          documentId = record.documentId,
-          filePath = record.filePath,
-          deleteLocalFile = deleteLocalFile,
-          stillReferencedPaths = remainingPaths,
-        )
-        _storageStats.value = PdfFileImporter.calculateStorageStats(appContext)
+      PdfDocumentManager.removeFromRecent(
+        context = appContext,
+        repository = recentRepo,
+        record = record,
+      )
+      _cacheStats.value = withContext(Dispatchers.IO) {
+        PdfDocumentManager.calculateCacheStats(appContext)
       }
-      refreshInAppPdfList()
     }
   }
 
-  fun clearImageCaches() {
+  fun clearAllCaches() {
     viewModelScope.launch {
       val activeDocId = _readerState.value.source?.documentId
       withContext(Dispatchers.IO) {
-        PdfFileImporter.clearAllImageCaches(appContext, keepDocumentId = activeDocId)
-        _storageStats.value = PdfFileImporter.calculateStorageStats(appContext)
+        PdfDocumentManager.clearAllCaches(appContext, keepDocumentId = activeDocId)
+        _cacheStats.value = PdfDocumentManager.calculateCacheStats(appContext)
       }
     }
   }
@@ -176,10 +168,9 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     loadJob = null
     batchLoadJob?.cancel()
     batchLoadJob = null
-    ocrJob?.cancel()
-    ocrJob = null
     activeSession?.close()
     activeSession = null
+    _activeDocumentPrefs.value = null
     _readerState.update {
       ReaderUiState(viewMode = preferences.value.readerViewMode)
     }
@@ -189,7 +180,6 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     super.onCleared()
     loadJob?.cancel()
     batchLoadJob?.cancel()
-    ocrJob?.cancel()
     activeSession?.close()
     activeSession = null
   }
@@ -201,7 +191,6 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
   ) {
     loadJob?.cancel()
     batchLoadJob?.cancel()
-    ocrJob?.cancel()
     loadJob = viewModelScope.launch {
       _readerState.update {
         ReaderUiState(isLoading = true, viewMode = preferences.value.readerViewMode)
@@ -211,14 +200,22 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
           documentId = documentId,
           displayName = displayName,
           file = file,
-          isDebugTestAsset = false,
+          sizeBytes = file.length(),
+          lastModifiedMs = file.lastModified(),
+          mimeType = "application/pdf",
+          accessStatus = DocumentAccessStatus.ACCESSIBLE,
         )
         PdfDocumentCache.putSource(source)
         loadResolvedSource(source)
       } catch (c: CancellationException) {
         throw c
       } catch (e: Exception) {
-        _readerState.update { it.copy(isLoading = false, errorMessage = e.message ?: "Failed to open PDF") }
+        _readerState.update {
+          it.copy(
+            isLoading = false,
+            errorMessage = e.message ?: "Failed to open PDF",
+          )
+        }
       }
     }
   }
@@ -226,18 +223,30 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
   fun openPdfFromUri(uri: Uri) {
     loadJob?.cancel()
     batchLoadJob?.cancel()
-    ocrJob?.cancel()
     loadJob = viewModelScope.launch {
       _readerState.update {
         ReaderUiState(isLoading = true, viewMode = preferences.value.readerViewMode)
       }
       try {
-        val source = PdfFileImporter.importFromUri(appContext, uri)
+        val source = PdfDocumentManager.openFromSafUri(appContext, uri)
         loadResolvedSource(source)
       } catch (c: CancellationException) {
         throw c
+      } catch (e: SecurityException) {
+        _readerState.update {
+          it.copy(
+            isLoading = false,
+            errorAccessStatus = DocumentAccessStatus.PERMISSION_REVOKED,
+            errorMessage = e.message ?: "Access permission was denied for this PDF.",
+          )
+        }
       } catch (e: Exception) {
-        _readerState.update { it.copy(isLoading = false, errorMessage = e.message ?: "Failed to import PDF") }
+        _readerState.update {
+          it.copy(
+            isLoading = false,
+            errorMessage = e.message ?: "Failed to open PDF",
+          )
+        }
       }
     }
   }
@@ -245,23 +254,86 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
   fun openRecentDocument(record: RecentDocumentRecord) {
     loadJob?.cancel()
     batchLoadJob?.cancel()
-    ocrJob?.cancel()
     loadJob = viewModelScope.launch {
       _readerState.update {
-        ReaderUiState(isLoading = true, viewMode = preferences.value.readerViewMode)
+        ReaderUiState(isLoading = true, viewMode = record.lastViewMode)
       }
       try {
-        val resolved = PdfFileImporter.resolveExistingFile(
-          filePath = record.filePath,
-          documentId = record.documentId,
-          displayName = record.displayName,
-          isDebugAsset = record.isDebugAsset,
-        ) ?: error("Stored PDF file is no longer available on device.")
-        loadResolvedSource(resolved)
+        val resolved = PdfDocumentManager.resolveRecentSource(appContext, record)
+        if (resolved.accessStatus != DocumentAccessStatus.ACCESSIBLE) {
+          recentRepo.updateAccessStatus(record.documentId, resolved.accessStatus)
+          val msg = if (resolved.accessStatus == DocumentAccessStatus.PERMISSION_REVOKED) {
+            "Access permission for \"${record.displayName}\" was revoked or expired. Please re-select the PDF to continue reading from page ${record.lastPage}."
+          } else {
+            "\"${record.displayName}\" is no longer available at its previous location. Please re-select the PDF to continue reading from page ${record.lastPage}."
+          }
+          _readerState.update {
+            ReaderUiState(
+              source = resolved,
+              isLoading = false,
+              viewMode = record.lastViewMode,
+              currentPage = record.lastPage,
+              errorMessage = msg,
+              errorAccessStatus = resolved.accessStatus,
+            )
+          }
+          return@launch
+        }
+        loadResolvedSource(resolved, existingRecord = record)
       } catch (c: CancellationException) {
         throw c
       } catch (e: Exception) {
-        _readerState.update { it.copy(isLoading = false, errorMessage = e.message ?: "Unable to reopen document") }
+        _readerState.update {
+          it.copy(isLoading = false, errorMessage = e.message ?: "Unable to reopen document")
+        }
+      }
+    }
+  }
+
+  fun relinkRecentDocument(documentId: String, newUri: Uri) {
+    loadJob?.cancel()
+    batchLoadJob?.cancel()
+    loadJob = viewModelScope.launch {
+      val previousRecord = recentRepo.getById(documentId)
+      _readerState.update {
+        ReaderUiState(
+          isLoading = true,
+          viewMode = previousRecord?.lastViewMode ?: preferences.value.readerViewMode,
+        )
+      }
+      try {
+        val relinkedSource = PdfDocumentManager.openFromSafUri(
+          context = appContext,
+          uri = newUri,
+          overrideDocumentId = documentId,
+        )
+        if (previousRecord != null &&
+          previousRecord.cacheFingerprint.isNotBlank() &&
+          previousRecord.cacheFingerprint != relinkedSource.cacheFingerprint
+        ) {
+          PdfDocumentCache.invalidateDocument(documentId)
+          ReflowDiskCache.invalidateDocument(appContext, documentId)
+        }
+        val updatedRecord = recentRepo.relinkSafUri(
+          oldDocumentId = documentId,
+          newContentUri = newUri.toString(),
+          newDisplayName = relinkedSource.displayName,
+          newSizeBytes = relinkedSource.sizeBytes,
+          newLastModifiedMs = relinkedSource.lastModifiedMs,
+          newMimeType = relinkedSource.mimeType,
+          newCacheFingerprint = relinkedSource.cacheFingerprint,
+        ) ?: previousRecord
+        loadResolvedSource(relinkedSource, existingRecord = updatedRecord)
+      } catch (c: CancellationException) {
+        throw c
+      } catch (e: Exception) {
+        _readerState.update {
+          it.copy(
+            isLoading = false,
+            errorAccessStatus = DocumentAccessStatus.PERMISSION_REVOKED,
+            errorMessage = e.message ?: "Unable to relink PDF",
+          )
+        }
       }
     }
   }
@@ -275,55 +347,97 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     val created = withContext(Dispatchers.IO) {
       extractor.openSession(
         context = appContext,
-        file = source.file,
-        documentId = source.documentId,
-        fileName = source.displayName,
+        source = source,
       )
     }
     activeSession = created
     return created
   }
 
-  private suspend fun loadResolvedSource(source: ResolvedPdfSource) {
-    val savedPos = prefsRepo.loadDocumentPosition(source.documentId)
-    val requestedStartPage = (savedPos?.pageNumber ?: 1).coerceAtLeast(1)
-    val startMode = savedPos?.viewMode ?: preferences.value.readerViewMode
+  private suspend fun loadResolvedSource(
+    source: ResolvedPdfSource,
+    existingRecord: RecentDocumentRecord? = null,
+  ) {
+    val savedRecord = existingRecord ?: recentRepo.getById(source.documentId)
+    val legacyPos = if (savedRecord == null) prefsRepo.loadDocumentPosition(source.documentId) else null
+    val requestedStartPage = (savedRecord?.lastPage ?: legacyPos?.pageNumber ?: 1).coerceAtLeast(1)
+    val startMode = savedRecord?.lastViewMode ?: legacyPos?.viewMode ?: prefsRepo.preferencesFlow.first().readerViewMode
+    val restoredBlockId = savedRecord?.lastBlockId ?: legacyPos?.blockId
+    val restoredCharOffset = savedRecord?.lastCharOffset ?: legacyPos?.charOffset ?: 0
+    val restoredScrollIdx = savedRecord?.scrollItemIndex ?: legacyPos?.scrollItemIndex ?: 0
+    val restoredScrollPx = savedRecord?.scrollItemOffsetPx ?: legacyPos?.scrollItemOffsetPx ?: 0
+
+    val baseDocPrefs = savedRecord?.perDocPreferences ?: prefsRepo.preferencesFlow.first()
+    _activeDocumentPrefs.value = baseDocPrefs.copy(
+      readerViewMode = startMode,
+      reflowEnabled = startMode != ReaderViewMode.ORIGINAL,
+    )
+
+    val expectedWindow = savedRecord?.pageCount?.takeIf { it > 0 }?.let {
+      computePageWindow(requestedStartPage, it)
+    } ?: (requestedStartPage..requestedStartPage)
 
     val cachedDoc = PdfDocumentCache.getDocument(source.documentId)
-    val doc = if (cachedDoc != null && cachedDoc.pageByNumber(requestedStartPage) != null) {
-      cachedDoc
-    } else {
-      val session = getOrOpenSession(source)
-      val totalPages = session.totalPages.coerceAtLeast(1)
-      val window = computePageWindow(requestedStartPage, totalPages)
-      val batchDoc = withContext(Dispatchers.Default) {
-        session.extractPageRange(window.first, window.last) { cur, total ->
-          _readerState.update { it.copy(extractionCurrentPage = cur, extractionTotalPages = total) }
+    val doc = when {
+      cachedDoc != null && cachedDoc.pageByNumber(requestedStartPage) != null -> cachedDoc
+      else -> {
+        val diskDoc = withContext(Dispatchers.IO) {
+          ReflowDiskCache.loadDocumentForRange(
+            context = appContext,
+            documentId = source.documentId,
+            expectedFingerprint = source.cacheFingerprint,
+            requiredPageRange = expectedWindow,
+          )
+        }
+        if (diskDoc != null && diskDoc.pageByNumber(requestedStartPage) != null) {
+          PdfDocumentCache.mergePages(source.documentId, diskDoc)
+        } else {
+          val session = getOrOpenSession(source)
+          val totalPages = session.totalPages.coerceAtLeast(1)
+          val window = computePageWindow(requestedStartPage, totalPages)
+          val batchDoc = withContext(Dispatchers.Default) {
+            session.extractPageRange(window.first, window.last) { cur, total ->
+              _readerState.update { it.copy(extractionCurrentPage = cur, extractionTotalPages = total) }
+            }
+          }
+          withContext(Dispatchers.IO) {
+            ReflowDiskCache.savePages(appContext, batchDoc, source.cacheFingerprint)
+          }
+          PdfDocumentCache.mergePages(source.documentId, batchDoc)
         }
       }
-      PdfDocumentCache.mergePages(source.documentId, batchDoc)
     }
 
     val totalPages = doc.metadata.totalPages.coerceAtLeast(1)
     val startPage = requestedStartPage.coerceIn(1, totalPages)
 
-    prefsRepo.recordRecentDocument(
+    recentRepo.upsert(
       RecentDocumentRecord(
         documentId = source.documentId,
         displayName = source.displayName,
-        filePath = source.file.absolutePath,
+        contentUri = source.uri?.toString() ?: savedRecord?.contentUri,
+        filePath = if (source.uri != null) "" else (source.file?.absolutePath ?: savedRecord?.filePath.orEmpty()),
+        sizeBytes = source.sizeBytes ?: savedRecord?.sizeBytes,
+        lastModifiedMs = source.lastModifiedMs ?: savedRecord?.lastModifiedMs,
+        mimeType = source.mimeType ?: savedRecord?.mimeType,
+        addedAtMs = savedRecord?.addedAtMs ?: System.currentTimeMillis(),
         pageCount = totalPages,
         lastPage = startPage,
+        lastBlockId = restoredBlockId,
+        lastCharOffset = restoredCharOffset,
+        scrollItemIndex = restoredScrollIdx,
+        scrollItemOffsetPx = restoredScrollPx,
+        lastViewMode = startMode,
         lastOpenedMs = System.currentTimeMillis(),
-        isDebugAsset = source.isDebugTestAsset,
+        accessStatus = DocumentAccessStatus.ACCESSIBLE,
+        cacheFingerprint = source.cacheFingerprint,
+        perDocPreferences = _activeDocumentPrefs.value,
       ),
     )
 
     viewModelScope.launch(Dispatchers.IO) {
-      PdfFileImporter.pruneImageCaches(appContext, keepDocumentId = source.documentId)
-      val activeIds = (recentDocuments.value.map { it.documentId } + source.documentId).toSet()
-      PdfFileImporter.pruneOrphanedImportedPdfs(appContext, activeRecentDocumentIds = activeIds)
-      _storageStats.value = PdfFileImporter.calculateStorageStats(appContext)
+      PdfDocumentManager.pruneCaches(appContext, keepDocumentId = source.documentId)
+      _cacheStats.value = PdfDocumentManager.calculateCacheStats(appContext)
     }
 
     _readerState.update {
@@ -337,10 +451,10 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         extractionTotalPages = totalPages,
         viewMode = startMode,
         currentPage = startPage,
-        activeBlockId = savedPos?.blockId,
-        restoredScrollBlockId = savedPos?.blockId,
-        restoredScrollIndex = savedPos?.scrollItemIndex ?: 0,
-        restoredScrollOffsetPx = savedPos?.scrollItemOffsetPx ?: 0,
+        activeBlockId = restoredBlockId,
+        restoredScrollBlockId = restoredBlockId,
+        restoredScrollIndex = restoredScrollIdx,
+        restoredScrollOffsetPx = restoredScrollPx,
         scrollSyncNonce = it.scrollSyncNonce + 1,
       )
     }
@@ -386,13 +500,39 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         it.copy(isLoadingMorePages = true, loadingBatchRange = range)
       }
       try {
-        val session = getOrOpenSession(source)
-        val batchDoc = withContext(Dispatchers.Default) {
-          session.extractPageRange(range.first, range.last)
+        val diskDoc = withContext(Dispatchers.IO) {
+          ReflowDiskCache.loadDocumentForRange(
+            context = appContext,
+            documentId = source.documentId,
+            expectedFingerprint = source.cacheFingerprint,
+            requiredPageRange = range,
+          )
+        }
+        val batchDoc = if (diskDoc != null) {
+          diskDoc
+        } else {
+          val session = getOrOpenSession(source)
+          val extracted = withContext(Dispatchers.Default) {
+            session.extractPageRange(range.first, range.last)
+          }
+          withContext(Dispatchers.IO) {
+            ReflowDiskCache.savePages(appContext, extracted, source.cacheFingerprint)
+          }
+          extracted
         }
         val mergedDoc = PdfDocumentCache.mergePages(source.documentId, batchDoc)
         val targetBlock = targetScrollPage?.let { ReflowValidator.findFirstBlockForPage(mergedDoc, it) }
         _readerState.update { current ->
+          val updatedMatches = if (current.isSearchOpen && current.searchQuery.isNotBlank()) {
+            findMatchesInDocument(mergedDoc, current.searchQuery)
+          } else {
+            current.searchMatches
+          }
+          val nextIdx = if (updatedMatches.isEmpty()) {
+            -1
+          } else {
+            current.activeSearchMatchIndex.coerceIn(0, updatedMatches.lastIndex)
+          }
           current.copy(
             document = mergedDoc,
             isLoadingMorePages = false,
@@ -402,7 +542,12 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             activeBlockId = targetBlock?.id ?: current.activeBlockId,
             restoredScrollBlockId = targetBlock?.id ?: current.restoredScrollBlockId,
             scrollSyncNonce = if (targetScrollPage != null) current.scrollSyncNonce + 1 else current.scrollSyncNonce,
+            searchMatches = updatedMatches,
+            activeSearchMatchIndex = nextIdx,
           )
+        }
+        withContext(Dispatchers.IO) {
+          _cacheStats.value = PdfDocumentManager.calculateCacheStats(appContext)
         }
       } catch (c: CancellationException) {
         throw c
@@ -418,6 +563,93 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  fun toggleSearch(open: Boolean) {
+    _readerState.update { current ->
+      if (!open) {
+        current.copy(
+          isSearchOpen = false,
+          searchQuery = "",
+          searchMatches = emptyList(),
+          activeSearchMatchIndex = -1,
+        )
+      } else {
+        val matches = if (current.searchQuery.isNotBlank() && current.document != null) {
+          findMatchesInDocument(current.document, current.searchQuery)
+        } else {
+          emptyList()
+        }
+        current.copy(
+          isSearchOpen = true,
+          searchMatches = matches,
+          activeSearchMatchIndex = if (matches.isNotEmpty()) 0 else -1,
+        )
+      }
+    }
+  }
+
+  fun updateSearchQuery(query: String) {
+    val doc = _readerState.value.document
+    val matches = if (doc != null && query.isNotBlank()) {
+      findMatchesInDocument(doc, query)
+    } else {
+      emptyList()
+    }
+    _readerState.update {
+      it.copy(
+        isSearchOpen = true,
+        searchQuery = query,
+        searchMatches = matches,
+        activeSearchMatchIndex = if (matches.isNotEmpty()) 0 else -1,
+      )
+    }
+    matches.firstOrNull()?.let { first ->
+      jumpToPage(first.pageNumber, first.blockId)
+    }
+  }
+
+  fun nextSearchMatch() {
+    val matches = _readerState.value.searchMatches
+    if (matches.isEmpty()) return
+    val nextIdx = (_readerState.value.activeSearchMatchIndex + 1).mod(matches.size)
+    val match = matches[nextIdx]
+    _readerState.update { it.copy(activeSearchMatchIndex = nextIdx) }
+    jumpToPage(match.pageNumber, match.blockId)
+  }
+
+  fun previousSearchMatch() {
+    val matches = _readerState.value.searchMatches
+    if (matches.isEmpty()) return
+    val prevIdx = (_readerState.value.activeSearchMatchIndex - 1).mod(matches.size)
+    val match = matches[prevIdx]
+    _readerState.update { it.copy(activeSearchMatchIndex = prevIdx) }
+    jumpToPage(match.pageNumber, match.blockId)
+  }
+
+  private fun findMatchesInDocument(doc: ReflowDocument, rawQuery: String): List<ReflowSearchMatch> {
+    val q = rawQuery.trim()
+    if (q.isEmpty()) return emptyList()
+    val results = mutableListOf<ReflowSearchMatch>()
+    for (block in doc.allBlocks) {
+      val text = block.text
+      if (text.isBlank()) continue
+      var startIdx = 0
+      while (startIdx < text.length) {
+        val found = text.indexOf(q, startIndex = startIdx, ignoreCase = true)
+        if (found < 0) break
+        results.add(
+          ReflowSearchMatch(
+            pageNumber = block.sourcePage,
+            blockId = block.id,
+            matchStart = found,
+            matchLength = q.length,
+          ),
+        )
+        startIdx = found + q.length.coerceAtLeast(1)
+      }
+    }
+    return results
+  }
+
   fun setReaderViewMode(mode: ReaderViewMode) {
     val state = _readerState.value
     val doc = state.document ?: return
@@ -430,6 +662,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         _readerState.update {
           it.copy(
             viewMode = ReaderViewMode.ORIGINAL,
+            isSearchOpen = false,
             currentPage = targetPage,
             scrollSyncNonce = it.scrollSyncNonce + 1,
           )
@@ -461,9 +694,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
 
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(readerViewMode = mode, reflowEnabled = mode != ReaderViewMode.ORIGINAL) }
-      persistCurrentPosition()
+    updateReadingPreferences {
+      it.copy(readerViewMode = mode, reflowEnabled = mode != ReaderViewMode.ORIGINAL)
     }
   }
 
@@ -477,10 +709,13 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     _readerState.update {
       it.copy(
         viewMode = ReaderViewMode.ORIGINAL,
+        isSearchOpen = false,
         currentPage = clamped,
       )
     }
-    viewModelScope.launch { persistCurrentPosition() }
+    updateReadingPreferences {
+      it.copy(readerViewMode = ReaderViewMode.ORIGINAL, reflowEnabled = false)
+    }
   }
 
   fun jumpToPage(pageNumber: Int, blockId: String? = null) {
@@ -558,205 +793,168 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch { persistCurrentPosition() }
   }
 
-  fun runOcrForPages(targetPages: List<Int>, forceRerun: Boolean = true) {
-    val state = _readerState.value
-    val source = state.source ?: return
-    val doc = state.document ?: return
-    if (targetPages.isEmpty()) return
-
-    ocrJob?.cancel()
-    ocrJob = viewModelScope.launch {
-      _readerState.update { it.copy(ocrProgress = OcrProgress(targetPages.first(), 0, targetPages.size), ocrErrorMessage = null) }
-      try {
-        val updated = ocrProcessor.runOcrOnPages(
-          file = source.file,
-          document = doc,
-          targetPages = targetPages,
-          context = appContext,
-          forceRerun = forceRerun,
-        ) { progress ->
-          _readerState.update { it.copy(ocrProgress = progress) }
-        }
-        PdfDocumentCache.putDocument(updated)
-        _readerState.update {
-          it.copy(
-            document = updated,
-            ocrProgress = null,
-          )
-        }
-      } catch (c: CancellationException) {
-        throw c
-      } catch (t: Throwable) {
-        _readerState.update {
-          it.copy(
-            ocrProgress = null,
-            ocrErrorMessage = "OCR failed: ${t.message ?: "ML Kit unavailable"}",
-          )
-        }
-      }
+  private fun updateReadingPreferences(
+    transform: (ReflowReadingPreferences) -> ReflowReadingPreferences,
+  ) {
+    val base = _activeDocumentPrefs.value ?: preferences.value
+    val next = transform(base)
+    if (_readerState.value.source != null) {
+      _activeDocumentPrefs.value = next
+    }
+    viewModelScope.launch {
+      prefsRepo.writePreferences(next)
+      persistCurrentPosition()
     }
   }
 
   fun increaseFontScale() {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(fontScale = (it.fontScale + 0.1f).coerceAtMost(2.0f)) }
-    }
+    updateReadingPreferences { it.copy(fontScale = (it.fontScale + 0.1f).coerceAtMost(2.0f)) }
   }
 
   fun decreaseFontScale() {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(fontScale = (it.fontScale - 0.1f).coerceAtLeast(0.75f)) }
-    }
+    updateReadingPreferences { it.copy(fontScale = (it.fontScale - 0.1f).coerceAtLeast(0.75f)) }
   }
 
   fun setFontScale(scale: Float) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(fontScale = scale.coerceIn(0.75f, 2.0f)) }
-    }
+    updateReadingPreferences { it.copy(fontScale = scale.coerceIn(0.75f, 2.0f)) }
   }
 
   fun setLineSpacing(multiplier: Float) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(lineSpacingMultiplier = multiplier) }
-    }
+    updateReadingPreferences { it.copy(lineSpacingMultiplier = multiplier) }
   }
 
   fun setParagraphSpacing(dp: Float) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(paragraphSpacingDp = dp) }
-    }
+    updateReadingPreferences { it.copy(paragraphSpacingDp = dp) }
   }
 
   fun setHorizontalMargin(dp: Float) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(horizontalMarginDp = dp) }
-    }
+    updateReadingPreferences { it.copy(horizontalMarginDp = dp) }
   }
 
   fun setFontFamily(family: ReaderFontFamily) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(fontFamily = family) }
-    }
+    updateReadingPreferences { it.copy(fontFamily = family) }
   }
 
   fun setThemeMode(mode: ReaderThemeMode) {
-    viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    updateReadingPreferences { current ->
+      val bg = if (mode == ReaderThemeMode.DARK) {
+        com.example.ui.theme.ReaderBgSlateDark.value.let { currentBg(mode) }
+      } else {
+        currentBg(mode)
+      }
+      val text = currentText(mode)
+      current.copy(themeMode = mode, backgroundColorArgb = bg, textColorArgb = text)
+    }
+  }
+
+  private fun currentBg(mode: ReaderThemeMode): Int {
+    return if (mode == ReaderThemeMode.DARK) {
+      android.graphics.Color.rgb(30, 31, 34)
+    } else {
+      android.graphics.Color.rgb(250, 248, 244)
+    }
+  }
+
+  private fun currentText(mode: ReaderThemeMode): Int {
+    return if (mode == ReaderThemeMode.DARK) {
+      android.graphics.Color.rgb(232, 230, 223)
+    } else {
+      android.graphics.Color.rgb(28, 27, 25)
+    }
   }
 
   fun setBackgroundSwatch(swatch: BackgroundColorSwatch) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { current ->
-        val nextMode = if (swatch.isDark) ReaderThemeMode.DARK else ReaderThemeMode.LIGHT
-        current.copy(
-          themeMode = nextMode,
-          backgroundColorArgb = swatch.color.value.let {
-            android.graphics.Color.argb(
-              (swatch.color.alpha * 255).toInt(),
-              (swatch.color.red * 255).toInt(),
-              (swatch.color.green * 255).toInt(),
-              (swatch.color.blue * 255).toInt(),
-            )
-          },
-          textColorArgb = if (swatch.isDark && current.themeMode == ReaderThemeMode.LIGHT) {
-            android.graphics.Color.rgb(232, 230, 223)
-          } else if (!swatch.isDark && current.themeMode == ReaderThemeMode.DARK) {
-            android.graphics.Color.rgb(28, 27, 25)
-          } else {
-            current.textColorArgb
-          },
-        )
-      }
+    updateReadingPreferences { current ->
+      val nextMode = if (swatch.isDark) ReaderThemeMode.DARK else ReaderThemeMode.LIGHT
+      current.copy(
+        themeMode = nextMode,
+        backgroundColorArgb = android.graphics.Color.argb(
+          (swatch.color.alpha * 255).toInt(),
+          (swatch.color.red * 255).toInt(),
+          (swatch.color.green * 255).toInt(),
+          (swatch.color.blue * 255).toInt(),
+        ),
+        textColorArgb = if (swatch.isDark && current.themeMode == ReaderThemeMode.LIGHT) {
+          android.graphics.Color.rgb(232, 230, 223)
+        } else if (!swatch.isDark && current.themeMode == ReaderThemeMode.DARK) {
+          android.graphics.Color.rgb(28, 27, 25)
+        } else {
+          current.textColorArgb
+        },
+      )
     }
   }
 
   fun setBackgroundColorArgb(argb: Int, isDark: Boolean) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { current ->
-        current.copy(
-          themeMode = if (isDark) ReaderThemeMode.DARK else ReaderThemeMode.LIGHT,
-          backgroundColorArgb = argb,
-          textColorArgb = if (isDark && current.themeMode != ReaderThemeMode.DARK) {
-            android.graphics.Color.rgb(232, 230, 223)
-          } else if (!isDark && current.themeMode == ReaderThemeMode.DARK) {
-            android.graphics.Color.rgb(28, 27, 25)
-          } else {
-            current.textColorArgb
-          },
-        )
-      }
+    updateReadingPreferences { current ->
+      current.copy(
+        themeMode = if (isDark) ReaderThemeMode.DARK else ReaderThemeMode.LIGHT,
+        backgroundColorArgb = argb,
+        textColorArgb = if (isDark && current.themeMode != ReaderThemeMode.DARK) {
+          android.graphics.Color.rgb(232, 230, 223)
+        } else if (!isDark && current.themeMode == ReaderThemeMode.DARK) {
+          android.graphics.Color.rgb(28, 27, 25)
+        } else {
+          current.textColorArgb
+        },
+      )
     }
   }
 
   fun setTextColorArgb(argb: Int) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(textColorArgb = argb) }
-    }
+    updateReadingPreferences { it.copy(textColorArgb = argb) }
   }
 
   fun setStackedTablesOnNarrow(stacked: Boolean) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(stackedTablesOnNarrow = stacked) }
-    }
+    updateReadingPreferences { it.copy(stackedTablesOnNarrow = stacked) }
   }
 
   fun setPaginationMode(mode: ReaderPaginationMode) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(paginationMode = mode) }
-    }
+    updateReadingPreferences { it.copy(paginationMode = mode) }
   }
 
   fun setOriginalScrollDirection(direction: OriginalScrollDirection) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(originalScrollDirection = direction) }
-    }
+    updateReadingPreferences { it.copy(originalScrollDirection = direction) }
   }
 
   fun setOriginalTwoColumnMode(enabled: Boolean) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(originalTwoColumnMode = enabled) }
-    }
+    updateReadingPreferences { it.copy(originalTwoColumnMode = enabled) }
   }
 
   fun setFullScreenMode(enabled: Boolean) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(fullScreenMode = enabled) }
-    }
+    updateReadingPreferences { it.copy(fullScreenMode = enabled) }
   }
 
   fun setOriginalCropMode(mode: OriginalCropMode) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences { it.copy(originalCropMode = mode) }
-    }
+    updateReadingPreferences { it.copy(originalCropMode = mode) }
   }
 
   fun setAutoCropLevel(level: AutoCropLevel) {
-    viewModelScope.launch {
-      prefsRepo.updatePreferences {
-        it.copy(
-          originalCropMode = OriginalCropMode.AUTO,
-          autoCropLevel = level,
-        )
-      }
+    updateReadingPreferences {
+      it.copy(
+        originalCropMode = OriginalCropMode.AUTO,
+        autoCropLevel = level,
+      )
     }
   }
 
   fun setManualCropInsets(insets: CropInsets) {
     val c = insets.clamped()
-    viewModelScope.launch {
-      prefsRepo.updatePreferences {
-        it.copy(
-          originalCropMode = OriginalCropMode.MANUAL,
-          manualCropLeft = c.left,
-          manualCropTop = c.top,
-          manualCropRight = c.right,
-          manualCropBottom = c.bottom,
-        )
-      }
+    updateReadingPreferences {
+      it.copy(
+        originalCropMode = OriginalCropMode.MANUAL,
+        manualCropLeft = c.left,
+        manualCropTop = c.top,
+        manualCropRight = c.right,
+        manualCropBottom = c.bottom,
+      )
     }
   }
 
   fun clearError() {
-    _readerState.update { it.copy(errorMessage = null, ocrErrorMessage = null) }
+    _readerState.update {
+      it.copy(errorMessage = null, errorAccessStatus = DocumentAccessStatus.ACCESSIBLE)
+    }
   }
 
   private suspend fun persistCurrentPosition() {
@@ -765,29 +963,22 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     val doc = state.document ?: return
     val block = doc.allBlocks.firstOrNull { it.id == state.activeBlockId }
       ?: ReflowValidator.findFirstBlockForPage(doc, state.currentPage)
-    prefsRepo.saveDocumentPosition(
-      DocumentReadingPosition(
-        documentId = source.documentId,
-        pageNumber = state.currentPage,
-        blockId = block?.id,
-        charOffset = block?.startCharOffset ?: 0,
-        scrollItemIndex = state.restoredScrollIndex,
-        scrollItemOffsetPx = state.restoredScrollOffsetPx,
-        isReflowMode = state.viewMode == ReaderViewMode.REFLOW,
-        updatedAtEpochMs = System.currentTimeMillis(),
-        viewMode = state.viewMode,
-      ),
+    val pos = DocumentReadingPosition(
+      documentId = source.documentId,
+      pageNumber = state.currentPage,
+      blockId = block?.id,
+      charOffset = block?.startCharOffset ?: 0,
+      scrollItemIndex = state.restoredScrollIndex,
+      scrollItemOffsetPx = state.restoredScrollOffsetPx,
+      isReflowMode = state.viewMode == ReaderViewMode.REFLOW,
+      updatedAtEpochMs = System.currentTimeMillis(),
+      viewMode = state.viewMode,
     )
-    prefsRepo.recordRecentDocument(
-      RecentDocumentRecord(
-        documentId = source.documentId,
-        displayName = source.displayName,
-        filePath = source.file.absolutePath,
-        pageCount = doc.metadata.totalPages,
-        lastPage = state.currentPage,
-        lastOpenedMs = System.currentTimeMillis(),
-        isDebugAsset = source.isDebugTestAsset,
-      ),
+    val docPrefs = _activeDocumentPrefs.value
+    recentRepo.saveReadingState(
+      documentId = source.documentId,
+      position = pos,
+      perDocPreferences = docPrefs,
     )
   }
 

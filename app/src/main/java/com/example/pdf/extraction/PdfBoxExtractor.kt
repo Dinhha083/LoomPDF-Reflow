@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.Path
 import android.graphics.PointF
+import com.example.pdf.data.ResolvedPdfSource
 import com.example.pdf.layout.ReflowLayoutAnalyzer
 import com.example.pdf.model.PageTextSource
 import com.example.pdf.model.PdfDocumentComposition
@@ -16,10 +17,6 @@ import com.example.pdf.model.ReflowBoundingBox
 import com.example.pdf.model.ReflowDocument
 import com.example.pdf.model.ReflowMetadata
 import com.example.pdf.model.ReflowPage
-import com.example.pdf.model.TextLayerSelectionDecision
-import com.example.pdf.ocr.OcrPageRecognizer
-import com.example.pdf.ocr.PdfOcrProcessor
-import com.example.pdf.ocr.PdfPageBitmapRenderer
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.contentstream.PDFGraphicsStreamEngine
 import com.tom_roush.pdfbox.contentstream.operator.Operator
@@ -107,7 +104,6 @@ data class RawPageExtraction(
   val imageCoverageRatio: Float,
   val warnings: List<String>,
   val images: List<ExtractedRawImage> = emptyList(),
-  val isOcrSource: Boolean = false,
   val fullPageImageCount: Int = 0,
   val invisibleGlyphRatio: Float = 0f,
   val textInsideLargeImageRatio: Float = 0f,
@@ -117,16 +113,13 @@ data class RawPageExtraction(
 interface PdfDocumentExtractor {
   suspend fun extractDocument(
     context: Context,
-    file: File,
-    documentId: String,
-    fileName: String,
+    source: ResolvedPdfSource,
     onProgress: (currentPage: Int, totalPages: Int) -> Unit = { _, _ -> },
   ): ReflowDocument
 }
 
 class PdfBoxExtractor(
   private val layoutAnalyzer: ReflowLayoutAnalyzer = ReflowLayoutAnalyzer(),
-  private val ocrProcessor: PdfOcrProcessor? = null,
 ) : PdfDocumentExtractor {
 
   companion object {
@@ -199,8 +192,9 @@ class PdfBoxExtractor(
     val fileName: String,
     val title: String,
     val totalPages: Int,
+    private val context: Context?,
     private val document: PDDocument,
-    private val sourceFile: File,
+    private val source: ResolvedPdfSource?,
     private val imageOutDir: File,
   ) : Closeable {
     private val mutex = Mutex()
@@ -217,8 +211,9 @@ class PdfBoxExtractor(
       val clampedStart = startPage.coerceIn(1, totalPages.coerceAtLeast(1))
       val clampedEnd = endPage.coerceIn(clampedStart, totalPages.coerceAtLeast(1))
       extractRangeFromDocument(
+        context = context,
         document = document,
-        sourceFile = sourceFile,
+        source = source,
         documentId = documentId,
         fileName = fileName,
         docTitle = title,
@@ -238,53 +233,69 @@ class PdfBoxExtractor(
     }
   }
 
+  private fun createBoundedMemorySetting(cacheDir: File): MemoryUsageSetting {
+    val scratchDir = File(cacheDir, "pdfbox_scratch").apply { mkdirs() }
+    return MemoryUsageSetting.setupMixed(2L * 1024 * 1024).setTempDir(scratchDir)
+  }
+
+  fun openSession(
+    context: Context,
+    source: ResolvedPdfSource,
+  ): PdfExtractionSession {
+    ensureInitialized(context)
+    val baseCacheDir = context.cacheDir
+    val imageOutDir = File(baseCacheDir, "reflow_images/${source.documentId}").apply { mkdirs() }
+    val memSetting = createBoundedMemorySetting(baseCacheDir)
+    val document = when {
+      source.uri != null -> {
+        val stream = source.openInputStream(context)
+          ?: error("Unable to open PDF URI stream: ${source.displayName}")
+        stream.use { PDDocument.load(it, memSetting) }
+      }
+      source.file != null -> {
+        PDDocument.load(source.file, memSetting)
+      }
+      else -> error("No PDF URI or File available for ${source.displayName}")
+    }
+    val docTitle = document.documentInformation?.title?.trim()?.takeIf { it.isNotBlank() }
+      ?: source.displayName.substringBeforeLast('.')
+    return PdfExtractionSession(
+      documentId = source.documentId,
+      fileName = source.displayName,
+      title = docTitle,
+      totalPages = document.numberOfPages,
+      context = context.applicationContext,
+      document = document,
+      source = source,
+      imageOutDir = imageOutDir,
+    )
+  }
+
   fun openSession(
     context: Context,
     file: File,
     documentId: String,
     fileName: String,
   ): PdfExtractionSession {
-    ensureInitialized(context)
-    val baseCacheDir = context.cacheDir
-    val imageOutDir = File(baseCacheDir, "reflow_images/$documentId").apply { mkdirs() }
-    val document = PDDocument.load(file, MemoryUsageSetting.setupMixed(2L * 1024 * 1024))
-    val docTitle = document.documentInformation?.title?.trim()?.takeIf { it.isNotBlank() }
-      ?: fileName.substringBeforeLast('.')
-    return PdfExtractionSession(
-      documentId = documentId,
-      fileName = fileName,
-      title = docTitle,
-      totalPages = document.numberOfPages,
-      document = document,
-      sourceFile = file,
-      imageOutDir = imageOutDir,
+    return openSession(
+      context = context,
+      source = ResolvedPdfSource(
+        documentId = documentId,
+        displayName = fileName,
+        file = file,
+        sizeBytes = file.length(),
+        lastModifiedMs = file.lastModified(),
+      ),
     )
   }
 
   override suspend fun extractDocument(
     context: Context,
-    file: File,
-    documentId: String,
-    fileName: String,
+    source: ResolvedPdfSource,
     onProgress: (currentPage: Int, totalPages: Int) -> Unit,
   ): ReflowDocument {
-    ensureInitialized(context)
-    val baseCacheDir = context.cacheDir
-    val imageOutDir = File(baseCacheDir, "reflow_images/$documentId").apply { mkdirs() }
-    return PDDocument.load(file, MemoryUsageSetting.setupMixed(2L * 1024 * 1024)).use { document ->
-      val docTitle = document.documentInformation?.title?.trim()?.takeIf { it.isNotBlank() }
-        ?: fileName.substringBeforeLast('.')
-      extractRangeFromDocument(
-        document = document,
-        sourceFile = file,
-        documentId = documentId,
-        fileName = fileName,
-        docTitle = docTitle,
-        imageOutDir = imageOutDir,
-        startPage = 1,
-        endPage = document.numberOfPages,
-        onProgress = onProgress,
-      )
+    return openSession(context, source).use { session ->
+      session.extractPageRange(1, session.totalPages.coerceAtLeast(1), onProgress)
     }
   }
 
@@ -298,12 +309,14 @@ class PdfBoxExtractor(
     ensureInitialized(context)
     val baseCacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: ".")
     val imageOutDir = File(baseCacheDir, "reflow_images/$documentId").apply { mkdirs() }
-    return PDDocument.load(inputStream, MemoryUsageSetting.setupMixed(2L * 1024 * 1024)).use { document ->
+    val memSetting = createBoundedMemorySetting(baseCacheDir)
+    return PDDocument.load(inputStream, memSetting).use { document ->
       val docTitle = document.documentInformation?.title?.trim()?.takeIf { it.isNotBlank() }
         ?: fileName.substringBeforeLast('.')
       extractRangeFromDocument(
+        context = context?.applicationContext,
         document = document,
-        sourceFile = null,
+        source = null,
         documentId = documentId,
         fileName = fileName,
         docTitle = docTitle,
@@ -316,8 +329,9 @@ class PdfBoxExtractor(
   }
 
   private suspend fun extractRangeFromDocument(
+    context: Context?,
     document: PDDocument,
-    sourceFile: File?,
+    source: ResolvedPdfSource?,
     documentId: String,
     fileName: String,
     docTitle: String,
@@ -337,137 +351,90 @@ class PdfBoxExtractor(
     val totalPages = document.numberOfPages
     var runningCharOffset = 0
     val noisyScanPages = mutableListOf<Int>()
-    val ocrProcessedPages = mutableListOf<Int>()
-    val verifiedEmbeddedOcrPages = mutableListOf<Int>()
-    val imageOcrReplacedPages = mutableListOf<Int>()
 
-    var sharedRenderer: PdfPageBitmapRenderer? = null
-    var sharedRecognizer: OcrPageRecognizer? = null
-    var ocrBackendUnavailable = false
+    if (totalPages > 0) {
+      val sPage = startPage.coerceIn(1, totalPages)
+      val ePage = endPage.coerceIn(sPage, totalPages)
+      for (pageNumber in sPage..ePage) {
+        currentCoroutineContext().ensureActive()
+        val pageIndex = pageNumber - 1
+        onProgress(pageNumber, totalPages)
 
-    try {
-      if (totalPages > 0) {
-        val sPage = startPage.coerceIn(1, totalPages)
-        val ePage = endPage.coerceIn(sPage, totalPages)
-        for (pageNumber in sPage..ePage) {
-          currentCoroutineContext().ensureActive()
-          val pageIndex = pageNumber - 1
-          onProgress(pageNumber, totalPages)
+        val pdPage = document.getPage(pageIndex)
+        val rawPage = extractRawPage(document, pdPage, pageNumber, imageOutDir)
 
-          val pdPage = document.getPage(pageIndex)
-          val rawPage = extractRawPage(document, pdPage, pageNumber, imageOutDir)
+        val analysis = layoutAnalyzer.analyzePage(rawPage, runningCharOffset)
+        var finalPage = analysis.page
 
-          val analysis = layoutAnalyzer.analyzePage(rawPage, runningCharOffset)
-          var finalPage = analysis.page
+        // Render vector flowcharts or raster figures that have overlapping vector callouts
+        val blocksNeedingRender = finalPage.blocks.mapIndexedNotNull { idx, block ->
+          if (block.blockType != ReflowBlockType.Image) return@mapIndexedNotNull null
+          val needsVectorRender = block.imagePath == null
+          val hasOverlappingCallout = block.imagePath != null &&
+            analysis.compositeImageBlockIds.contains(block.id)
+          if (needsVectorRender || hasOverlappingCallout) idx to block else null
+        }
 
-          // Render vector flowcharts or raster figures that have overlapping vector callouts
-          val blocksNeedingRender = finalPage.blocks.mapIndexedNotNull { idx, block ->
-            if (block.blockType != ReflowBlockType.Image) return@mapIndexedNotNull null
-            val needsVectorRender = block.imagePath == null
-            val hasOverlappingCallout = block.imagePath != null &&
-              analysis.compositeImageBlockIds.contains(block.id)
-            if (needsVectorRender || hasOverlappingCallout) idx to block else null
-          }
-
-          if (blocksNeedingRender.isNotEmpty()) {
-            val regions = blocksNeedingRender.map { it.second.boundingBox }
-            val fallbackLabels = analysis.diagramLabels
-            val rendered = DiagramBitmapRenderer.renderRegions(
-              pdfFile = sourceFile,
-              pageNumber = pageNumber,
-              pageWidthPt = rawPage.widthPt,
-              pageHeightPt = rawPage.heightPt,
-              regions = regions,
-              outputDir = imageOutDir,
-              filePrefix = "p${pageNumber}_diag",
-              fallbackRects = rawPage.rectBoxes,
-              fallbackLines = rawPage.vectorLines,
-              fallbackLabels = fallbackLabels,
-              fallbackImages = rawPage.images,
-            )
-            val updatedBlocks = finalPage.blocks.toMutableList()
-            blocksNeedingRender.forEachIndexed { rIdx, (blockIdx, block) ->
-              val res = rendered.getOrNull(rIdx)
-              if (res != null) {
-                // On JVM without PdfRenderer, prefer already-extracted PDImage bitmap for composite raster+callout if available
-                val useCompositeOrExisting = if (block.imagePath != null && sourceFile == null) {
-                  null
-                } else {
-                  res
-                }
-                if (useCompositeOrExisting != null) {
-                  updatedBlocks[blockIdx] = block.copy(
-                    imagePath = useCompositeOrExisting.filePath,
-                    imageWidthPx = useCompositeOrExisting.widthPx,
-                    imageHeightPx = useCompositeOrExisting.heightPx,
-                  )
-                }
+        if (blocksNeedingRender.isNotEmpty()) {
+          val regions = blocksNeedingRender.map { it.second.boundingBox }
+          val fallbackLabels = analysis.diagramLabels
+          val rendered = DiagramBitmapRenderer.renderRegions(
+            context = context,
+            source = source,
+            pageNumber = pageNumber,
+            pageWidthPt = rawPage.widthPt,
+            pageHeightPt = rawPage.heightPt,
+            regions = regions,
+            outputDir = imageOutDir,
+            filePrefix = "p${pageNumber}_diag",
+            fallbackRects = rawPage.rectBoxes,
+            fallbackLines = rawPage.vectorLines,
+            fallbackLabels = fallbackLabels,
+            fallbackImages = rawPage.images,
+          )
+          val updatedBlocks = finalPage.blocks.toMutableList()
+          blocksNeedingRender.forEachIndexed { rIdx, (blockIdx, block) ->
+            val res = rendered.getOrNull(rIdx)
+            if (res != null) {
+              // On JVM without PdfRenderer, prefer already-extracted PDImage bitmap for composite raster+callout if available
+              val useCompositeOrExisting = if (block.imagePath != null && source == null) {
+                null
+              } else {
+                res
+              }
+              if (useCompositeOrExisting != null) {
+                updatedBlocks[blockIdx] = block.copy(
+                  imagePath = useCompositeOrExisting.filePath,
+                  imageWidthPx = useCompositeOrExisting.widthPx,
+                  imageHeightPx = useCompositeOrExisting.heightPx,
+                )
               }
             }
-            finalPage = finalPage.copy(blocks = updatedBlocks)
           }
-
-          // Image-aware verification & OCR recovery integrated directly into normal Reflow flow
-          val needsOcrVerification = rawPage.pageClassification == PdfPageClassification.SCANNED_IMAGE_ONLY ||
-            rawPage.pageClassification == PdfPageClassification.SCANNED_WITH_OCR_LAYER ||
-            rawPage.pageClassification == PdfPageClassification.FULL_PAGE_IMAGE_WITH_OCR_OVERLAY
-
-          if (needsOcrVerification && ocrProcessor != null && sourceFile != null && sourceFile.exists() && !ocrBackendUnavailable) {
-            currentCoroutineContext().ensureActive()
-            try {
-              val renderer = sharedRenderer ?: ocrProcessor.openBitmapRenderer(sourceFile).also { sharedRenderer = it }
-              val recognizer = sharedRecognizer ?: ocrProcessor.openRecognizer().also { sharedRecognizer = it }
-              val verifiedPage = ocrProcessor.verifyOrRecoverPageForReflow(
-                file = sourceFile,
-                documentId = documentId,
-                rawPage = rawPage,
-                embeddedPage = finalPage,
-                imageOutDir = imageOutDir,
-                sharedRenderer = renderer,
-                sharedRecognizer = recognizer,
-                useCache = true,
-              )
-              finalPage = rebasePageOffsets(verifiedPage, runningCharOffset)
-            } catch (c: CancellationException) {
-              throw c
-            } catch (_: Throwable) {
-              ocrBackendUnavailable = true
-            }
-          }
-
-          runningCharOffset = (finalPage.blocks.lastOrNull()?.endCharOffset?.plus(1)) ?: analysis.nextCharOffset
-          detectedEncodings.addAll(analysis.encodings)
-          if (finalPage.textSource == PageTextSource.SCANNED_IMAGE_ONLY) {
-            scannedPages.add(pageNumber)
-          }
-          if (finalPage.isScannedWithNoisyText) {
-            noisyScanPages.add(pageNumber)
-          }
-          if (finalPage.textSource == PageTextSource.OCR_GENERATED) {
-            ocrProcessedPages.add(pageNumber)
-          }
-          when (finalPage.selectionDecision) {
-            TextLayerSelectionDecision.EMBEDDED_OCR_VERIFIED_KEPT -> verifiedEmbeddedOcrPages.add(pageNumber)
-            TextLayerSelectionDecision.IMAGE_OCR_REPLACED_EMBEDDED -> imageOcrReplacedPages.add(pageNumber)
-            else -> Unit
-          }
-          if (analysis.hasMultiColumn || finalPage.blocks.any { it.columnIndex > 0 }) {
-            multiColumnPages.add(pageNumber)
-          }
-
-          val unextractedImages = finalPage.blocks.count {
-            it.blockType == ReflowBlockType.Image && it.imagePath.isNullOrBlank()
-          }
-          if (unextractedImages > 0) {
-            unsupportedElements.add("Page $pageNumber: $unextractedImages figure(s) fell back to Original PDF mode")
-          }
-          allWarnings.addAll(finalPage.warnings)
-          pages.add(finalPage)
+          finalPage = finalPage.copy(blocks = updatedBlocks)
         }
+
+        runningCharOffset = (finalPage.blocks.lastOrNull()?.endCharOffset?.plus(1)) ?: analysis.nextCharOffset
+        detectedEncodings.addAll(analysis.encodings)
+        if (finalPage.textSource == PageTextSource.SCANNED_IMAGE_ONLY) {
+          scannedPages.add(pageNumber)
+        }
+        if (finalPage.isScannedWithNoisyText) {
+          noisyScanPages.add(pageNumber)
+        }
+        if (analysis.hasMultiColumn || finalPage.blocks.any { it.columnIndex > 0 }) {
+          multiColumnPages.add(pageNumber)
+        }
+
+        val unextractedImages = finalPage.blocks.count {
+          it.blockType == ReflowBlockType.Image && it.imagePath.isNullOrBlank()
+        }
+        if (unextractedImages > 0) {
+          unsupportedElements.add("Page $pageNumber: $unextractedImages figure(s) fell back to Original PDF mode")
+        }
+        allWarnings.addAll(finalPage.warnings)
+        pages.add(finalPage)
       }
-    } finally {
-      runCatching { sharedRenderer?.close() }
-      runCatching { sharedRecognizer?.close() }
     }
 
     val durationMs = System.currentTimeMillis() - startMs
@@ -487,7 +454,6 @@ class PdfBoxExtractor(
         totalBlocks = totalBlocks,
         scannedPages = scannedPages,
         noisyScanPages = noisyScanPages,
-        ocrProcessedPages = ocrProcessedPages,
         detectedEncodings = detectedEncodings.toList(),
         multiColumnPages = multiColumnPages.distinct().sorted(),
         tableCount = tableCount,
@@ -495,27 +461,9 @@ class PdfBoxExtractor(
         unsupportedElements = unsupportedElements.toList(),
         extractionDurationMs = durationMs,
         documentComposition = composition,
-        verifiedEmbeddedOcrPages = verifiedEmbeddedOcrPages,
-        imageOcrReplacedPages = imageOcrReplacedPages,
       ),
       outlineEntries = preExtractedOutline ?: extractOutlineEntries(document),
     )
-  }
-
-  private fun rebasePageOffsets(page: ReflowPage, startOffset: Int): ReflowPage {
-    if (page.blocks.isEmpty()) return page
-    var cursor = startOffset
-    val rebased = page.blocks.map { block ->
-      val s = cursor
-      val e = s + block.text.length
-      cursor = e + 1
-      if (block.startCharOffset == s && block.endCharOffset == e) {
-        block
-      } else {
-        block.copy(startCharOffset = s, endCharOffset = e)
-      }
-    }
-    return page.copy(blocks = rebased)
   }
 
   private fun extractOutlineEntries(document: PDDocument): List<PdfOutlineEntry> {
@@ -710,7 +658,6 @@ class PdfBoxExtractor(
       imageCoverageRatio = coverage,
       warnings = warnings,
       images = collector.extractedImages,
-      isOcrSource = false,
       fullPageImageCount = collector.fullPageImageCount,
       invisibleGlyphRatio = invisibleRatio,
       textInsideLargeImageRatio = insideLargeRatio,

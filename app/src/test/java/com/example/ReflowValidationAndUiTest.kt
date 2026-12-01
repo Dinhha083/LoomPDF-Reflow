@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
@@ -60,25 +61,14 @@ class ReflowValidationAndUiTest {
 
   @Test
   fun testNoReflowTestSuiteAndFullConsolidatedReaderFlows() {
-    // 1. Verify "Reflow Text Suite" / debug test card was removed from Home screen
+    // 1. Verify "Reflow Text Suite" / debug test card and old in-app picker sheet do not exist
     composeRule.onNodeWithTag("open_pdf_button").assertIsDisplayed()
     composeRule.onNodeWithTag("debug_test_suite_card").assertDoesNotExist()
     composeRule.onNodeWithTag("open_reflow_test_pdf_button").assertDoesNotExist()
     composeRule.onNodeWithTag("run_reflow_validation_button").assertDoesNotExist()
+    composeRule.onNodeWithTag("in_app_pdf_picker").assertDoesNotExist()
     composeRule.onNodeWithText("Open Reflow Test PDF").assertDoesNotExist()
     composeRule.onNodeWithText("Run Reflow Validation").assertDoesNotExist()
-
-    // 1b. Verify clicking Open PDF File opens the In-App PDF Picker instead of launching an external app
-    composeRule.onNodeWithTag("open_pdf_button").performClick()
-    composeRule.waitUntil(timeoutMillis = 5_000) {
-      composeRule.onAllNodesWithTag("in_app_pdf_picker").fetchSemanticsNodes().isNotEmpty()
-    }
-    composeRule.onNodeWithTag("pdf_picker_search_input").assertIsDisplayed()
-    composeRule.onNodeWithTag("pdf_picker_system_import_button").assertIsDisplayed()
-    composeRule.onNodeWithTag("pdf_picker_close_button").performClick()
-    composeRule.waitUntil(timeoutMillis = 5_000) {
-      composeRule.onAllNodesWithTag("in_app_pdf_picker").fetchSemanticsNodes().isEmpty()
-    }
 
     // 2. Open a local PDF via ViewModel and launch it from Recent Documents
     val localPdf = copyTestPdfToCache()
@@ -100,13 +90,28 @@ class ReflowValidationAndUiTest {
       composeRule.onAllNodesWithTag("reflow_lazy_column").fetchSemanticsNodes().isNotEmpty()
     }
 
-    // 3. Verify Page indicator & 2-way mode switcher (no dedicated OCR mode) at bottom of screen
+    // 3. Verify Page indicator & 2-way mode switcher (no dedicated OCR mode) + In-Reader Search button
     composeRule.onNodeWithTag("mode_reflow_button").assertIsDisplayed()
     composeRule.onNodeWithTag("mode_original_button").assertIsDisplayed()
     composeRule.onNodeWithTag("mode_ocr_button").assertDoesNotExist()
     composeRule.onNodeWithTag("reader_page_indicator").assertIsDisplayed()
+    composeRule.onNodeWithTag("reader_search_button").assertIsDisplayed()
     composeRule.onNodeWithTag("reader_toc_button").assertIsDisplayed()
     composeRule.onNodeWithTag("reader_fullscreen_button").assertIsDisplayed()
+
+    // 3b. Open Reflow Search Bar, enter a Vietnamese query, verify match counter & close
+    composeRule.onNodeWithTag("reader_search_button").performClick()
+    composeRule.waitUntil(timeoutMillis = 5_000) {
+      composeRule.onAllNodesWithTag("reader_search_input").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeRule.onNodeWithTag("reader_search_input").performTextInput("phổi")
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("reader_search_count").assertIsDisplayed()
+    composeRule.onNodeWithTag("reader_search_next").performClick()
+    composeRule.onNodeWithTag("reader_search_close").performClick()
+    composeRule.waitUntil(timeoutMillis = 5_000) {
+      composeRule.onAllNodesWithTag("reader_search_bar").fetchSemanticsNodes().isEmpty()
+    }
 
     val pageIndicatorTop = composeRule.onNodeWithTag("reader_page_indicator").getBoundsInRoot().top
     val modeSwitcherTop = composeRule.onNodeWithTag("mode_reflow_button").getBoundsInRoot().top

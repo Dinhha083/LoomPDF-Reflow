@@ -317,151 +317,6 @@ class ReflowExtractionAndLayoutTest {
   }
 
   @Test
-  fun testScannedOcrPreservesTableListHeadingAndPictures() {
-    val context = ApplicationProvider.getApplicationContext<Context>()
-    val pageW = 600f
-    val pageH = 850f
-    val scale = 2f
-    val bmpW = (pageW * scale).toInt()
-    val bmpH = (pageH * scale).toInt()
-
-    val bitmap = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
-    val pxBuf = IntArray(bmpW * bmpH) { android.graphics.Color.WHITE }
-    fun fillRectPx(x0: Int, y0: Int, x1: Int, y1: Int, color: Int) {
-      for (y in y0.coerceIn(0, bmpH - 1)..y1.coerceIn(0, bmpH - 1)) {
-        val rowOff = y * bmpW
-        for (x in x0.coerceIn(0, bmpW - 1)..x1.coerceIn(0, bmpW - 1)) {
-          pxBuf[rowOff + x] = color
-        }
-      }
-    }
-
-    // Draw a 3-col, 3-row bordered table (y = 200..440 pt -> 400..880 px)
-    val tLeft = (50f * scale).toInt()
-    val tRight = (550f * scale).toInt()
-    val colX = listOf(50f, 180f, 380f, 550f).map { (it * scale).toInt() }
-    val rowY = listOf(200f, 250f, 345f, 440f).map { (it * scale).toInt() }
-    for (ry in rowY) fillRectPx(tLeft, ry - 1, tRight, ry + 1, android.graphics.Color.BLACK)
-    for (cx in colX) fillRectPx(cx - 1, rowY.first(), cx + 1, rowY.last(), android.graphics.Color.BLACK)
-
-    // Draw a dark CT-style illustration inside cell row 1 (dataRow 0), col 2
-    fillRectPx((395f * scale).toInt(), (265f * scale).toInt(), (535f * scale).toInt(), (330f * scale).toInt(), android.graphics.Color.DKGRAY)
-    // Draw a dark illustration inside cell row 2 (dataRow 1), col 2
-    fillRectPx((395f * scale).toInt(), (360f * scale).toInt(), (535f * scale).toInt(), (425f * scale).toInt(), android.graphics.Color.DKGRAY)
-
-    // Draw a standalone raster diagram/X-ray below text (y = 560..710 pt)
-    fillRectPx((180f * scale).toInt(), (560f * scale).toInt(), (420f * scale).toInt(), (710f * scale).toInt(), android.graphics.Color.DKGRAY)
-    bitmap.setPixels(pxBuf, 0, bmpW, 0, 0, bmpW, bmpH)
-
-    fun rectPt(l: Float, t: Float, r: Float, b: Float) = android.graphics.Rect(
-      (l * scale).toInt(),
-      (t * scale).toInt(),
-      (r * scale).toInt(),
-      (b * scale).toInt(),
-    )
-    fun ocrLine(text: String, l: Float, t: Float, r: Float, b: Float, splitWords: Boolean = true): com.example.pdf.ocr.OcrObservedLine {
-      val box = rectPt(l, t, r, b)
-      val elems = if (splitWords) {
-        val words = text.split(' ').filter { it.isNotEmpty() }
-        val step = (r - l) / words.size.coerceAtLeast(1)
-        words.mapIndexed { idx, w ->
-          com.example.pdf.ocr.OcrObservedElement(
-            text = w,
-            boundsPx = rectPt(l + idx * step, t, l + (idx + 1) * step - 2f, b),
-          )
-        }
-      } else {
-        listOf(com.example.pdf.ocr.OcrObservedElement(text, box))
-      }
-      return com.example.pdf.ocr.OcrObservedLine(text = text, boundsPx = box, confidence = 0.91f, elements = elems)
-    }
-
-    val lines = listOf(
-      ocrLine("5. TRIỆU CHỨNG", 50f, 80f, 220f, 102f),
-      ocrLine("- Ho khạc đờm đặc màu xanh.", 60f, 118f, 340f, 134f),
-      ocrLine("- Đau ngực bên bệnh, sốt cao.", 60f, 144f, 340f, 160f),
-      // Table header row (y 215..232) with elements in 3 distinct columns
-      com.example.pdf.ocr.OcrObservedLine(
-        text = "Dấu hiệu Tiêu chuẩn Hình ảnh",
-        boundsPx = rectPt(60f, 215f, 520f, 232f),
-        confidence = 0.90f,
-        elements = listOf(
-          com.example.pdf.ocr.OcrObservedElement("Dấu hiệu", rectPt(60f, 215f, 150f, 232f)),
-          com.example.pdf.ocr.OcrObservedElement("Tiêu chuẩn", rectPt(195f, 215f, 310f, 232f)),
-          com.example.pdf.ocr.OcrObservedElement("Hình ảnh", rectPt(395f, 215f, 500f, 232f)),
-        ),
-      ),
-      // Table row 1 (y 270..288)
-      com.example.pdf.ocr.OcrObservedLine(
-        text = "Khí phế thủng Nhiều vùng tròn",
-        boundsPx = rectPt(60f, 270f, 355f, 288f),
-        confidence = 0.92f,
-        elements = listOf(
-          com.example.pdf.ocr.OcrObservedElement("Khí phế thủng", rectPt(60f, 270f, 165f, 288f)),
-          com.example.pdf.ocr.OcrObservedElement("Nhiều vùng tròn", rectPt(195f, 270f, 355f, 288f)),
-        ),
-      ),
-      // Table row 2 (y 365..383)
-      com.example.pdf.ocr.OcrObservedLine(
-        text = "Bóng khí Thành mỏng",
-        boundsPx = rectPt(60f, 365f, 340f, 383f),
-        confidence = 0.89f,
-        elements = listOf(
-          com.example.pdf.ocr.OcrObservedElement("Bóng khí", rectPt(60f, 365f, 145f, 383f)),
-          com.example.pdf.ocr.OcrObservedElement("Thành mỏng", rectPt(195f, 365f, 340f, 383f)),
-        ),
-      ),
-      ocrLine("5.1.3. X-quang", 50f, 480f, 190f, 500f),
-      ocrLine("Chỉ thấy đám mờ như là viêm phổi.", 60f, 515f, 400f, 532f),
-      ocrLine("Hình 1.1. Hình ảnh viêm phổi trái trên phim X-quang", 90f, 725f, 500f, 742f),
-    )
-
-    val origPage = com.example.pdf.model.ReflowPage(
-      pageNumber = 1,
-      widthPt = pageW,
-      heightPt = pageH,
-      blocks = emptyList(),
-      textSource = PageTextSource.SCANNED_IMAGE_ONLY,
-    )
-    val processor = com.example.pdf.ocr.PdfOcrProcessor()
-    val outDir = java.io.File(context.cacheDir, "ocr_layout_test_out").apply {
-      deleteRecursively()
-      mkdirs()
-    }
-    val ocrPage = try {
-      processor.buildOcrReflowPageFromObservation(
-        original = origPage,
-        observation = com.example.pdf.ocr.OcrPageObservation(bmpW, bmpH, lines),
-        bitmap = bitmap,
-        imageOutDir = outDir,
-      )
-    } finally {
-      bitmap.recycle()
-    }
-
-    assertEquals(PageTextSource.OCR_GENERATED, ocrPage.textSource)
-    val types = ocrPage.blocks.map { it.blockType }
-    assertTrue("OCR must reconstruct Heading, got $types", ReflowBlockType.Heading in types)
-    assertTrue("OCR must reconstruct List, got $types", ReflowBlockType.List in types)
-    assertTrue("OCR must reconstruct Table, got $types", ReflowBlockType.Table in types)
-    assertTrue("OCR must preserve standalone Image figure, got $types", ReflowBlockType.Image in types)
-    assertTrue("OCR must preserve Caption, got $types", ReflowBlockType.Caption in types)
-
-    val table = ocrPage.blocks.first { it.blockType == ReflowBlockType.Table }
-    val tableData = requireNotNull(table.tableData)
-    assertEquals(3, tableData.columnCount)
-    assertEquals(2, tableData.rows.size)
-    assertEquals(2, tableData.cellImages.size)
-    assertTrue(java.io.File(requireNotNull(tableData.cellImages["0:2"])).exists())
-
-    val listBlock = ocrPage.blocks.first { it.blockType == ReflowBlockType.List }
-    assertEquals(2, listBlock.listItems.size)
-
-    val imageBlock = ocrPage.blocks.first { it.blockType == ReflowBlockType.Image }
-    assertTrue(java.io.File(imageBlock.imagePath!!).exists())
-  }
-
-  @Test
   fun testChunkedPageBatchExtractionLoadsThreePagesAtATime() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val localFile = java.io.File(context.cacheDir, "chunked_test_ref.pdf")
@@ -648,43 +503,14 @@ class ReflowExtractionAndLayoutTest {
   }
 
   @Test
-  fun testInAppPdfBrowserFindsPdfsAndFormatsSize() = runBlocking {
-    val context = ApplicationProvider.getApplicationContext<Context>()
-    val scanRoot = java.io.File(context.cacheDir, "in_app_scan_test").apply {
-      deleteRecursively()
-      mkdirs()
-    }
-    try {
-      val validPdf = java.io.File(scanRoot, "Medical_Guide.pdf").apply {
-        writeBytes(ByteArray(2048) { 0x25 })
-      }
-      java.io.File(scanRoot, "Empty.pdf").writeBytes(ByteArray(0))
-      java.io.File(scanRoot, "Notes.txt").writeText("not a pdf")
-
-      val items = com.example.pdf.data.InAppPdfBrowser.scanAvailablePdfs(
-        context = context,
-        recentDocuments = emptyList(),
-        additionalSearchDirs = listOf(scanRoot),
-      )
-
-      val found = items.firstOrNull { it.file?.canonicalPath == validPdf.canonicalPath }
-      assertTrue("Expected Medical_Guide.pdf discovered in-app", found != null)
-      assertEquals("Medical_Guide.pdf", found!!.displayName)
-      assertFalse(items.any { it.displayName == "Empty.pdf" })
-      assertFalse(items.any { it.displayName == "Notes.txt" })
-      assertEquals("2 KB", com.example.pdf.data.InAppPdfBrowser.formatFileSize(2048L))
-    } finally {
-      scanRoot.deleteRecursively()
-    }
-  }
-
-  @Test
   fun testStorageCleanupPrunesCacheDeletesRecentAndMapsLegacyOcrMode() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    val repo = ReadingPreferencesRepository(context)
+    val prefsRepo = ReadingPreferencesRepository(context)
+    val db = com.example.pdf.data.db.LoomPdfDatabase.getInstance(context)
+    val recentRepo = com.example.pdf.data.db.RecentDocumentsRepository(db.recentDocumentDao())
 
     // Verify legacy persisted "OCR" viewMode in document position falls back safely to REFLOW
-    repo.saveDocumentPosition(
+    prefsRepo.saveDocumentPosition(
       com.example.pdf.data.DocumentReadingPosition(
         documentId = "doc_del_1",
         pageNumber = 4,
@@ -692,14 +518,13 @@ class ReflowExtractionAndLayoutTest {
       ),
     )
 
-    val importedDir = com.example.pdf.data.PdfFileImporter.importedPdfsDir(context).apply { mkdirs() }
-    val managedPdf = java.io.File(importedDir, "doc_del_1.pdf").apply { writeBytes(ByteArray(1024) { 1 }) }
+    val legacyImportedDir = java.io.File(context.filesDir, "imported_pdfs").apply { mkdirs() }
+    val legacyPdf = java.io.File(legacyImportedDir, "old_copy.pdf").apply { writeBytes(ByteArray(1024) { 1 }) }
     val externalDir = java.io.File(context.filesDir, "external_keep_test").apply { mkdirs() }
     val externalPdf = java.io.File(externalDir, "keep_me.pdf").apply { writeBytes(ByteArray(1024) { 2 }) }
     val cacheDocDir = java.io.File(context.cacheDir, "reflow_images/doc_del_1").apply { mkdirs() }
     java.io.File(cacheDocDir, "img.jpg").writeBytes(ByteArray(512) { 3 })
 
-    // Verify pruneImageCaches enforces 6 MB / max-2-doc limit
     val oldCache1 = java.io.File(context.cacheDir, "reflow_images/old_doc_a").apply { mkdirs() }
     val oldCache2 = java.io.File(context.cacheDir, "reflow_images/old_doc_b").apply { mkdirs() }
     java.io.File(oldCache1, "a.jpg").apply { writeBytes(ByteArray(1024)) }.setLastModified(1_000L)
@@ -708,48 +533,34 @@ class ReflowExtractionAndLayoutTest {
     oldCache2.setLastModified(2_000L)
 
     try {
-      com.example.pdf.data.PdfFileImporter.pruneImageCaches(context, keepDocumentId = "doc_del_1")
+      com.example.pdf.data.PdfDocumentManager.cleanupLegacyImportedPdfs(context)
+      assertFalse("Legacy imported_pdfs directory must be cleaned up", legacyPdf.exists())
+      assertFalse("Legacy imported_pdfs directory must be removed", legacyImportedDir.exists())
+
+      com.example.pdf.data.PdfDocumentManager.pruneCaches(context, keepDocumentId = "doc_del_1")
       assertTrue("Kept doc cache must remain", cacheDocDir.exists())
       assertFalse("Oldest excess cache dir must be pruned under 2-doc budget", oldCache1.exists())
 
-      // Record & remove recent document
-      repo.recordRecentDocument(
-        com.example.pdf.data.RecentDocumentRecord(
-          documentId = "doc_del_1",
-          displayName = "Managed.pdf",
-          filePath = managedPdf.absolutePath,
-          pageCount = 5,
-          lastPage = 2,
-          lastOpenedMs = System.currentTimeMillis(),
-        ),
-      )
-      assertTrue(repo.recentDocumentsFlow.first().any { it.documentId == "doc_del_1" })
-
-      repo.removeRecentDocument("doc_del_1")
-      assertFalse(repo.recentDocumentsFlow.first().any { it.documentId == "doc_del_1" })
-      assertEquals(null, repo.loadDocumentPosition("doc_del_1"))
-
-      com.example.pdf.data.PdfFileImporter.deleteDocumentStorage(
-        context = context,
+      val rec = com.example.pdf.data.RecentDocumentRecord(
         documentId = "doc_del_1",
-        filePath = managedPdf.absolutePath,
-        deleteLocalFile = false,
-      )
-      assertFalse("Managed PDF copy should be deleted", managedPdf.exists())
-      assertFalse("Document image cache should be deleted", cacheDocDir.exists())
-
-      com.example.pdf.data.PdfFileImporter.deleteDocumentStorage(
-        context = context,
-        documentId = "doc_ext_1",
+        displayName = "External.pdf",
         filePath = externalPdf.absolutePath,
-        deleteLocalFile = false,
+        pageCount = 5,
+        lastPage = 2,
+        lastOpenedMs = System.currentTimeMillis(),
       )
-      assertTrue("External PDF must NOT be deleted when deleteLocalFile = false", externalPdf.exists())
+      recentRepo.upsert(rec)
+      assertTrue(recentRepo.getAllSnapshot().any { it.documentId == "doc_del_1" })
+
+      com.example.pdf.data.PdfDocumentManager.removeFromRecent(context, recentRepo, rec)
+      assertFalse(recentRepo.getAllSnapshot().any { it.documentId == "doc_del_1" })
+      assertFalse("Document image cache should be deleted", cacheDocDir.exists())
+      assertTrue("Original external PDF must NEVER be deleted on Recent removal", externalPdf.exists())
     } finally {
       oldCache1.deleteRecursively()
       oldCache2.deleteRecursively()
       cacheDocDir.deleteRecursively()
-      managedPdf.delete()
+      legacyImportedDir.deleteRecursively()
       externalDir.deleteRecursively()
     }
   }

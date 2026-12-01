@@ -1,11 +1,12 @@
 package com.example.pdf.extraction
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
+import com.example.pdf.data.ResolvedPdfSource
 import com.example.pdf.model.ReflowBoundingBox
 import java.io.File
 import kotlin.math.roundToInt
@@ -28,11 +29,12 @@ object DiagramBitmapRenderer {
 
   /**
    * Renders one or more PDF page regions (vector flowcharts, or raster figures with vector callouts)
-   * using Android PdfRenderer when available, with a Canvas vector+label fallback if PdfRenderer
-   * cannot run (e.g. JVM Robolectric or stream-only extraction without a backing File).
+   * using Android PdfRenderer directly from the backing File or SAF Content URI, with a Canvas
+   * vector+label fallback when PdfRenderer cannot run (e.g. JVM Robolectric or stream-only tests).
    */
   fun renderRegions(
-    pdfFile: File?,
+    context: Context?,
+    source: ResolvedPdfSource?,
     pageNumber: Int,
     pageWidthPt: Float,
     pageHeightPt: Float,
@@ -47,8 +49,8 @@ object DiagramBitmapRenderer {
     if (regions.isEmpty()) return emptyList()
     outputDir.mkdirs()
 
-    val renderedFromPdf = if (pdfFile != null && pdfFile.exists()) {
-      tryRenderViaPdfRenderer(pdfFile, pageNumber, pageWidthPt, pageHeightPt, regions, outputDir, filePrefix)
+    val renderedFromPdf = if (source != null) {
+      tryRenderViaPdfRenderer(context, source, pageNumber, pageWidthPt, pageHeightPt, regions, outputDir, filePrefix)
     } else {
       null
     }
@@ -74,7 +76,8 @@ object DiagramBitmapRenderer {
   }
 
   private fun tryRenderViaPdfRenderer(
-    pdfFile: File,
+    context: Context?,
+    source: ResolvedPdfSource,
     pageNumber: Int,
     pageWidthPt: Float,
     pageHeightPt: Float,
@@ -82,11 +85,11 @@ object DiagramBitmapRenderer {
     outputDir: File,
     filePrefix: String,
   ): List<RenderedRegionBitmap?>? {
-    var pfd: ParcelFileDescriptor? = null
+    var handle: ResolvedPdfSource.PfdHandle? = null
     var renderer: PdfRenderer? = null
     return try {
-      pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
-      renderer = PdfRenderer(pfd)
+      handle = source.openSeekablePfd(context) ?: return null
+      renderer = PdfRenderer(handle.pfd)
       val pageIdx = pageNumber - 1
       if (pageIdx !in 0 until renderer.pageCount) return null
 
@@ -132,7 +135,7 @@ object DiagramBitmapRenderer {
       null
     } finally {
       runCatching { renderer?.close() }
-      runCatching { pfd?.close() }
+      runCatching { handle?.close() }
     }
   }
 

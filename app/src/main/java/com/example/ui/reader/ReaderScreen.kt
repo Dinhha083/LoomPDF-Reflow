@@ -20,12 +20,15 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -54,6 +57,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.example.R
 import com.example.pdf.data.AutoCropLevel
+import com.example.pdf.data.DocumentAccessStatus
 import com.example.pdf.data.OriginalCropMode
 import com.example.pdf.data.OriginalScrollDirection
 import com.example.pdf.data.ReaderFontFamily
@@ -62,7 +66,6 @@ import com.example.pdf.data.ReaderThemeMode
 import com.example.pdf.data.ReaderViewMode
 import com.example.pdf.data.ReflowReadingPreferences
 import com.example.ui.theme.LoomIcons
-import com.example.ui.viewmodel.PdfReaderViewModel
 import com.example.ui.viewmodel.ReaderUiState
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -81,8 +84,11 @@ fun ReaderScreen(
   onOriginalPageSelected: (Int) -> Unit,
   onReflowScrollChanged: (pageNumber: Int, blockId: String?, itemIndex: Int, itemOffsetPx: Int) -> Unit,
   onViewOriginalPage: (Int) -> Unit,
-  onRunOcrPages: (List<Int>) -> Unit,
-  onDismissError: () -> Unit = {},
+  onRelinkDocument: (String) -> Unit = {},
+  onToggleSearch: (Boolean) -> Unit = {},
+  onSearchQueryChange: (String) -> Unit = {},
+  onNextSearchMatch: () -> Unit = {},
+  onPreviousSearchMatch: () -> Unit = {},
   onPaginationModeChange: (ReaderPaginationMode) -> Unit,
   onOriginalScrollDirectionChange: (OriginalScrollDirection) -> Unit,
   onOriginalTwoColumnModeChange: (Boolean) -> Unit,
@@ -111,8 +117,12 @@ fun ReaderScreen(
   val isFullScreen = preferences.fullScreenMode
   val view = LocalView.current
 
-  BackHandler(enabled = isFullScreen) {
-    onFullScreenModeChange(false)
+  BackHandler(enabled = isFullScreen || state.isSearchOpen) {
+    if (state.isSearchOpen) {
+      onToggleSearch(false)
+    } else if (isFullScreen) {
+      onFullScreenModeChange(false)
+    }
   }
 
   LaunchedEffect(isFullScreen, view) {
@@ -163,6 +173,19 @@ fun ReaderScreen(
             )
           },
           actions = {
+            if (state.document != null && state.viewMode == ReaderViewMode.REFLOW) {
+              IconButton(
+                onClick = { onToggleSearch(!state.isSearchOpen) },
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .testTag("reader_search_button"),
+              ) {
+                Icon(
+                  imageVector = LoomIcons.Search,
+                  contentDescription = stringResource(R.string.action_search),
+                )
+              }
+            }
             if (state.document != null) {
               IconButton(
                 onClick = { showTocSheet = true },
@@ -244,105 +267,141 @@ fun ReaderScreen(
       }
     },
   ) { innerPadding ->
-    Box(
+    Column(
       modifier = Modifier
         .fillMaxSize()
         .padding(innerPadding),
-      contentAlignment = Alignment.Center,
     ) {
-      when {
-        state.isLoading -> {
-          Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier.padding(24.dp),
-          ) {
-            CircularProgressIndicator(modifier = Modifier.size(40.dp))
-            Text(
-              text = stringResource(R.string.loading_extracting_pdf),
-              style = MaterialTheme.typography.titleSmall,
-            )
-            if (state.extractionTotalPages > 0) {
+      if (!isFullScreen && state.isSearchOpen && state.viewMode == ReaderViewMode.REFLOW && state.document != null) {
+        ReflowSearchBar(
+          query = state.searchQuery,
+          matchCount = state.searchMatches.size,
+          activeIndex = state.activeSearchMatchIndex,
+          onQueryChange = onSearchQueryChange,
+          onPrevious = onPreviousSearchMatch,
+          onNext = onNextSearchMatch,
+          onClose = { onToggleSearch(false) },
+        )
+      }
+
+      Box(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth(),
+        contentAlignment = Alignment.Center,
+      ) {
+        when {
+          state.isLoading -> {
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+              modifier = Modifier.padding(24.dp),
+            ) {
+              CircularProgressIndicator(modifier = Modifier.size(40.dp))
               Text(
-                text = "Page ${state.extractionCurrentPage} / ${state.extractionTotalPages}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = stringResource(R.string.loading_extracting_pdf),
+                style = MaterialTheme.typography.titleSmall,
               )
-              LinearProgressIndicator(
-                progress = {
-                  state.extractionCurrentPage.toFloat() / state.extractionTotalPages.toFloat()
-                },
-                modifier = Modifier.width(220.dp),
-              )
+              if (state.extractionTotalPages > 0) {
+                Text(
+                  text = "Page ${state.extractionCurrentPage} / ${state.extractionTotalPages}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                LinearProgressIndicator(
+                  progress = {
+                    state.extractionCurrentPage.toFloat() / state.extractionTotalPages.toFloat()
+                  },
+                  modifier = Modifier.width(220.dp),
+                )
+              }
             }
           }
-        }
 
-        state.errorMessage != null -> {
-          Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.errorContainer,
-            modifier = Modifier.padding(24.dp),
-          ) {
-            Text(
-              text = state.errorMessage,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.padding(20.dp),
-            )
-          }
-        }
-
-        state.document != null && state.source != null -> {
-          when (state.viewMode) {
-            ReaderViewMode.REFLOW -> {
-              ReflowReaderContent(
-                document = state.document,
-                preferences = preferences,
-                currentPage = state.currentPage,
-                targetScrollBlockId = state.restoredScrollBlockId,
-                scrollSyncNonce = state.scrollSyncNonce,
-                ocrProgress = state.ocrProgress,
-                ocrErrorMessage = state.ocrErrorMessage,
-                isLoadingMorePages = state.isLoadingMorePages,
-                loadingBatchRange = state.loadingBatchRange,
-                onDismissOcrError = onDismissError,
-                onPaginationModeChange = onPaginationModeChange,
-                onLoadNextBatch = onLoadNextBatch,
-                onLoadPreviousBatch = onLoadPreviousBatch,
-                onScrollPositionChanged = onReflowScrollChanged,
-                onViewOriginalPage = onViewOriginalPage,
-                onRunOcrForPage = { page -> onRunOcrPages(listOf(page)) },
-                onRunOcrAllScanned = { pages -> onRunOcrPages(pages) },
-                isFullScreen = isFullScreen,
-                onToggleFullScreen = { onFullScreenModeChange(!isFullScreen) },
-              )
+          state.errorMessage != null -> {
+            Surface(
+              shape = RoundedCornerShape(16.dp),
+              color = MaterialTheme.colorScheme.errorContainer,
+              modifier = Modifier.padding(24.dp),
+            ) {
+              Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+              ) {
+                Text(
+                  text = state.errorMessage,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                if (state.errorAccessStatus != DocumentAccessStatus.ACCESSIBLE && state.source != null) {
+                  Button(
+                    onClick = { onRelinkDocument(state.source.documentId) },
+                    modifier = Modifier
+                      .minimumInteractiveComponentSize()
+                      .testTag("reader_reselect_pdf_button"),
+                  ) {
+                    Text(stringResource(R.string.action_reselect_pdf))
+                  }
+                }
+              }
             }
+          }
 
-            ReaderViewMode.ORIGINAL -> {
-              OriginalPdfViewer(
-                file = state.source.file,
-                currentPage = state.currentPage,
-                totalPages = state.document.metadata.totalPages,
-                scrollDirection = preferences.originalScrollDirection,
-                twoColumnMode = preferences.originalTwoColumnMode,
-                isFullScreen = isFullScreen,
-                cropMode = preferences.originalCropMode,
-                autoCropLevel = preferences.autoCropLevel,
-                manualCropInsets = CropInsets(
-                  left = preferences.manualCropLeft,
-                  top = preferences.manualCropTop,
-                  right = preferences.manualCropRight,
-                  bottom = preferences.manualCropBottom,
-                ),
-                onPageSelected = onOriginalPageSelected,
-                onScrollDirectionChange = onOriginalScrollDirectionChange,
-                onTwoColumnModeChange = onOriginalTwoColumnModeChange,
-                onCropModeChange = onOriginalCropModeChange,
-                onAutoCropLevelChange = onAutoCropLevelChange,
-                onManualCropChange = onManualCropChange,
-                onToggleFullScreen = { onFullScreenModeChange(!isFullScreen) },
-              )
+          state.document != null && state.source != null -> {
+            val activeSearchBlockId = if (state.isSearchOpen) {
+              state.searchMatches.getOrNull(state.activeSearchMatchIndex)?.blockId
+            } else {
+              null
+            }
+            when (state.viewMode) {
+              ReaderViewMode.REFLOW -> {
+                ReflowReaderContent(
+                  document = state.document,
+                  preferences = preferences,
+                  currentPage = state.currentPage,
+                  targetScrollBlockId = state.restoredScrollBlockId,
+                  scrollSyncNonce = state.scrollSyncNonce,
+                  isLoadingMorePages = state.isLoadingMorePages,
+                  loadingBatchRange = state.loadingBatchRange,
+                  searchQuery = if (state.isSearchOpen) state.searchQuery else "",
+                  activeSearchBlockId = activeSearchBlockId,
+                  onPaginationModeChange = onPaginationModeChange,
+                  onLoadNextBatch = onLoadNextBatch,
+                  onLoadPreviousBatch = onLoadPreviousBatch,
+                  onScrollPositionChanged = onReflowScrollChanged,
+                  onViewOriginalPage = onViewOriginalPage,
+                  isFullScreen = isFullScreen,
+                  onToggleFullScreen = { onFullScreenModeChange(!isFullScreen) },
+                )
+              }
+
+              ReaderViewMode.ORIGINAL -> {
+                OriginalPdfViewer(
+                  source = state.source,
+                  currentPage = state.currentPage,
+                  totalPages = state.document.metadata.totalPages,
+                  scrollDirection = preferences.originalScrollDirection,
+                  twoColumnMode = preferences.originalTwoColumnMode,
+                  isFullScreen = isFullScreen,
+                  cropMode = preferences.originalCropMode,
+                  autoCropLevel = preferences.autoCropLevel,
+                  manualCropInsets = CropInsets(
+                    left = preferences.manualCropLeft,
+                    top = preferences.manualCropTop,
+                    right = preferences.manualCropRight,
+                    bottom = preferences.manualCropBottom,
+                  ),
+                  onPageSelected = onOriginalPageSelected,
+                  onScrollDirectionChange = onOriginalScrollDirectionChange,
+                  onTwoColumnModeChange = onOriginalTwoColumnModeChange,
+                  onCropModeChange = onOriginalCropModeChange,
+                  onAutoCropLevelChange = onAutoCropLevelChange,
+                  onManualCropChange = onManualCropChange,
+                  onToggleFullScreen = { onFullScreenModeChange(!isFullScreen) },
+                  onRelinkRequested = { onRelinkDocument(state.source.documentId) },
+                )
+              }
             }
           }
         }
@@ -387,5 +446,92 @@ fun ReaderScreen(
       onStackedTablesChange = onStackedTablesChange,
       onDismiss = { showSettingsSheet = false },
     )
+  }
+}
+
+@Composable
+private fun ReflowSearchBar(
+  query: String,
+  matchCount: Int,
+  activeIndex: Int,
+  onQueryChange: (String) -> Unit,
+  onPrevious: () -> Unit,
+  onNext: () -> Unit,
+  onClose: () -> Unit,
+) {
+  Surface(
+    tonalElevation = 2.dp,
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    modifier = Modifier
+      .fillMaxWidth()
+      .testTag("reader_search_bar"),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        singleLine = true,
+        placeholder = { Text(stringResource(R.string.search_hint), maxLines = 1) },
+        modifier = Modifier
+          .weight(1f)
+          .testTag("reader_search_input"),
+      )
+      if (query.isNotBlank()) {
+        Text(
+          text = if (matchCount == 0) {
+            stringResource(R.string.search_no_results)
+          } else {
+            "${activeIndex + 1}/$matchCount"
+          },
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .testTag("reader_search_count"),
+        )
+      }
+      IconButton(
+        onClick = onPrevious,
+        enabled = matchCount > 0,
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .testTag("reader_search_prev"),
+      ) {
+        Icon(
+          imageVector = LoomIcons.KeyboardArrowUp,
+          contentDescription = stringResource(R.string.search_prev_match),
+        )
+      }
+      IconButton(
+        onClick = onNext,
+        enabled = matchCount > 0,
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .testTag("reader_search_next"),
+      ) {
+        Icon(
+          imageVector = LoomIcons.KeyboardArrowDown,
+          contentDescription = stringResource(R.string.search_next_match),
+        )
+      }
+      IconButton(
+        onClick = onClose,
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .testTag("reader_search_close"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Close,
+          contentDescription = stringResource(R.string.search_close),
+        )
+      }
+    }
   }
 }

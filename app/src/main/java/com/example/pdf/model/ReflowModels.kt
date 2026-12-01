@@ -14,7 +14,6 @@ enum class ReflowBlockType {
 
 enum class PageTextSource {
   EMBEDDED_PDF,
-  OCR_GENERATED,
   SCANNED_IMAGE_ONLY,
   EMPTY,
 }
@@ -34,28 +33,6 @@ enum class PdfDocumentComposition {
   MIXED_SCAN_AND_TEXT,
   EMPTY,
 }
-
-enum class TextLayerSelectionDecision {
-  EMBEDDED_TEXT_NO_SCAN,
-  EMBEDDED_OCR_VERIFIED_KEPT,
-  IMAGE_OCR_REPLACED_EMBEDDED,
-  IMAGE_OCR_FROM_SCAN_ONLY,
-  EMBEDDED_OCR_UNVERIFIED,
-  SCANNED_NO_TEXT,
-}
-
-data class OcrVerificationMetrics(
-  val embeddedQualityScore: Float,
-  val imageOcrQualityScore: Float,
-  val lineSimilarityScore: Float,
-  val regionCoverageScore: Float,
-  val vietnameseDiacriticScore: Float,
-  val numericConsistencyScore: Float,
-  val readingOrderScore: Float,
-  val missingTextRatio: Float,
-  val decision: TextLayerSelectionDecision,
-  val reason: String,
-)
 
 data class ReflowBoundingBox(
   val left: Float,
@@ -101,7 +78,6 @@ data class ReflowBlock(
   val style: ReflowTextStyle,
   val sourcePage: Int,
   val textSource: PageTextSource = PageTextSource.EMBEDDED_PDF,
-  val ocrConfidence: Float? = null,
   val headingLevel: Int = 2,
   val listItems: List<ReflowListItem> = emptyList(),
   val tableData: ReflowTableData? = null,
@@ -120,15 +96,12 @@ data class ReflowPage(
   val heightPt: Float,
   val blocks: List<ReflowBlock>,
   val textSource: PageTextSource,
-  val ocrConfidence: Float? = null,
   val rawText: String = "",
   val hasImages: Boolean = false,
   val imageCoverageRatio: Float = 0f,
   val isScannedWithNoisyText: Boolean = false,
   val warnings: List<String> = emptyList(),
   val pageClassification: PdfPageClassification = PdfPageClassification.TRUE_TEXT,
-  val selectionDecision: TextLayerSelectionDecision = TextLayerSelectionDecision.EMBEDDED_TEXT_NO_SCAN,
-  val verificationMetrics: OcrVerificationMetrics? = null,
 )
 
 data class ReflowMetadata(
@@ -137,7 +110,6 @@ data class ReflowMetadata(
   val totalBlocks: Int,
   val scannedPages: List<Int> = emptyList(),
   val noisyScanPages: List<Int> = emptyList(),
-  val ocrProcessedPages: List<Int> = emptyList(),
   val detectedEncodings: List<String> = emptyList(),
   val multiColumnPages: List<Int> = emptyList(),
   val tableCount: Int = 0,
@@ -145,8 +117,6 @@ data class ReflowMetadata(
   val unsupportedElements: List<String> = emptyList(),
   val extractionDurationMs: Long = 0L,
   val documentComposition: PdfDocumentComposition = PdfDocumentComposition.TEXT_ONLY,
-  val verifiedEmbeddedOcrPages: List<Int> = emptyList(),
-  val imageOcrReplacedPages: List<Int> = emptyList(),
 )
 
 data class PdfOutlineEntry(

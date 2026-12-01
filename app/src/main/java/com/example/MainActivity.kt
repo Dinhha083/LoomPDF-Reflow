@@ -17,7 +17,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.pdf.data.ReaderThemeMode
-import com.example.ui.home.InAppPdfPickerSheet
 import com.example.ui.home.LibraryHomeScreen
 import com.example.ui.reader.ReaderScreen
 import com.example.ui.theme.LoomPdfTheme
@@ -43,20 +42,32 @@ fun LoomPdfApp(
   val preferences by viewModel.preferences.collectAsStateWithLifecycle()
   val recentDocs by viewModel.recentDocuments.collectAsStateWithLifecycle()
   val readerState by viewModel.readerState.collectAsStateWithLifecycle()
-  val inAppPdfItems by viewModel.inAppPdfItems.collectAsStateWithLifecycle()
-  val isScanningPdfs by viewModel.isScanningPdfs.collectAsStateWithLifecycle()
-  val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
+  val cacheStats by viewModel.cacheStats.collectAsStateWithLifecycle()
 
-  var showInAppPicker by remember { mutableStateOf(false) }
+  var pendingRelinkDocId by remember { mutableStateOf<String?>(null) }
 
   val navController = rememberNavController()
-  val systemImportLauncher = rememberLauncherForActivityResult(
+  val systemOpenLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
   ) { uri ->
     if (uri != null) {
-      showInAppPicker = false
       viewModel.openPdfFromUri(uri)
-      navController.navigate(ROUTE_READER)
+      if (navController.currentDestination?.route != ROUTE_READER) {
+        navController.navigate(ROUTE_READER)
+      }
+    }
+  }
+
+  val relinkLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    val targetDocId = pendingRelinkDocId
+    pendingRelinkDocId = null
+    if (uri != null && targetDocId != null) {
+      viewModel.relinkRecentDocument(targetDocId, uri)
+      if (navController.currentDestination?.route != ROUTE_READER) {
+        navController.navigate(ROUTE_READER)
+      }
     }
   }
 
@@ -68,16 +79,23 @@ fun LoomPdfApp(
       composable(ROUTE_LIBRARY) {
         LibraryHomeScreen(
           recentDocuments = recentDocs,
+          cacheStats = cacheStats,
           onPickPdfClick = {
-            viewModel.refreshInAppPdfList()
-            showInAppPicker = true
+            systemOpenLauncher.launch(arrayOf("application/pdf"))
           },
           onOpenRecentDocument = { record ->
             viewModel.openRecentDocument(record)
             navController.navigate(ROUTE_READER)
           },
-          onDeleteRecentDocument = { record, deleteLocalFile ->
-            viewModel.deleteRecentDocument(record, deleteLocalFile)
+          onRelinkRecentDocument = { record ->
+            pendingRelinkDocId = record.documentId
+            relinkLauncher.launch(arrayOf("application/pdf"))
+          },
+          onDeleteRecentDocument = { record ->
+            viewModel.deleteRecentDocument(record)
+          },
+          onClearCache = {
+            viewModel.clearAllCaches()
           },
         )
       }
@@ -96,8 +114,14 @@ fun LoomPdfApp(
             viewModel.onReflowScrollChanged(page, blockId, idx, offset)
           },
           onViewOriginalPage = { page -> viewModel.jumpToOriginalPage(page) },
-          onRunOcrPages = { pages -> viewModel.runOcrForPages(pages) },
-          onDismissError = { viewModel.clearError() },
+          onRelinkDocument = { docId ->
+            pendingRelinkDocId = docId
+            relinkLauncher.launch(arrayOf("application/pdf"))
+          },
+          onToggleSearch = { open -> viewModel.toggleSearch(open) },
+          onSearchQueryChange = { q -> viewModel.updateSearchQuery(q) },
+          onNextSearchMatch = { viewModel.nextSearchMatch() },
+          onPreviousSearchMatch = { viewModel.previousSearchMatch() },
           onPaginationModeChange = { mode -> viewModel.setPaginationMode(mode) },
           onOriginalScrollDirectionChange = { dir -> viewModel.setOriginalScrollDirection(dir) },
           onOriginalTwoColumnModeChange = { enabled -> viewModel.setOriginalTwoColumnMode(enabled) },
@@ -121,23 +145,6 @@ fun LoomPdfApp(
           onJumpToPage = { page, blockId -> viewModel.jumpToPage(page, blockId) },
         )
       }
-    }
-
-    if (showInAppPicker) {
-      InAppPdfPickerSheet(
-        items = inAppPdfItems,
-        isScanning = isScanningPdfs,
-        storageStats = storageStats,
-        onSelectItem = { item ->
-          showInAppPicker = false
-          viewModel.openInAppPdfItem(item)
-          navController.navigate(ROUTE_READER)
-        },
-        onRefresh = { viewModel.refreshInAppPdfList() },
-        onClearCache = { viewModel.clearImageCaches() },
-        onBrowseSystemFallback = { systemImportLauncher.launch(arrayOf("application/pdf")) },
-        onDismiss = { showInAppPicker = false },
-      )
     }
   }
 }

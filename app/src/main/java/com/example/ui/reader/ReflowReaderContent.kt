@@ -17,18 +17,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -39,10 +36,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -79,6 +74,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -94,23 +92,21 @@ import com.example.pdf.data.ReaderFontFamily
 import com.example.pdf.data.ReaderPaginationMode
 import com.example.pdf.data.ReflowReadingPreferences
 import com.example.pdf.extraction.PdfBoxExtractor
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import com.example.pdf.model.PageTextSource
 import com.example.pdf.model.ReflowBlock
 import com.example.pdf.model.ReflowBlockType
 import com.example.pdf.model.ReflowDocument
 import com.example.pdf.model.ReflowPage
 import com.example.pdf.model.ReflowTableData
-import com.example.pdf.model.TextLayerSelectionDecision
-import com.example.pdf.ocr.OcrProgress
 import com.example.ui.theme.InterFamily
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LoomIcons
 import com.example.ui.theme.NewsreaderFamily
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface ReflowDisplayItem {
   val key: String
@@ -151,18 +147,15 @@ fun ReflowReaderContent(
   currentPage: Int,
   targetScrollBlockId: String?,
   scrollSyncNonce: Int,
-  ocrProgress: OcrProgress?,
-  ocrErrorMessage: String? = null,
   isLoadingMorePages: Boolean = false,
   loadingBatchRange: IntRange? = null,
-  onDismissOcrError: () -> Unit = {},
+  searchQuery: String = "",
+  activeSearchBlockId: String? = null,
   onPaginationModeChange: (ReaderPaginationMode) -> Unit = {},
   onLoadNextBatch: () -> Unit = {},
   onLoadPreviousBatch: () -> Unit = {},
   onScrollPositionChanged: (pageNumber: Int, blockId: String?, itemIndex: Int, itemOffsetPx: Int) -> Unit,
   onViewOriginalPage: (Int) -> Unit,
-  onRunOcrForPage: (Int) -> Unit,
-  onRunOcrAllScanned: (List<Int>) -> Unit,
   isFullScreen: Boolean = false,
   onToggleFullScreen: () -> Unit = {},
   modifier: Modifier = Modifier,
@@ -270,12 +263,10 @@ fun ReflowReaderContent(
       ReaderFontFamily.SYSTEM_SANS -> FontFamily.SansSerif
     }
   }
-
-  val allNeedingOcr = remember(document) {
-    document.pages
-      .filter { it.textSource == PageTextSource.SCANNED_IMAGE_ONLY || it.isScannedWithNoisyText }
-      .map { it.pageNumber }
-  }
+  val highlightBg = MaterialTheme.colorScheme.tertiaryContainer
+  val highlightActiveBg = MaterialTheme.colorScheme.primary
+  val highlightFg = MaterialTheme.colorScheme.onTertiaryContainer
+  val highlightActiveFg = MaterialTheme.colorScheme.onPrimary
 
   BoxWithConstraints(
     modifier = modifier
@@ -291,59 +282,6 @@ fun ReflowReaderContent(
         .fillMaxSize()
         .widthIn(max = 720.dp),
     ) {
-      if (ocrProgress != null) {
-        Surface(
-          color = MaterialTheme.colorScheme.secondaryContainer,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            Text(
-              text = "${stringResource(R.string.loading_ocr_progress)} Page ${ocrProgress.currentPage} (${ocrProgress.processedCount}/${ocrProgress.totalToProcess})",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-            LinearProgressIndicator(
-              progress = {
-                if (ocrProgress.totalToProcess > 0) {
-                  ocrProgress.processedCount.toFloat() / ocrProgress.totalToProcess.toFloat()
-                } else 0f
-              },
-              modifier = Modifier.fillMaxWidth(),
-            )
-          }
-        }
-      }
-
-      if (!ocrErrorMessage.isNullOrBlank()) {
-        Surface(
-          color = MaterialTheme.colorScheme.errorContainer,
-          modifier = Modifier
-            .fillMaxWidth()
-            .testTag("ocr_error_banner"),
-        ) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Text(
-              text = ocrErrorMessage,
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onDismissOcrError) {
-              Text(stringResource(R.string.action_cancel))
-            }
-          }
-        }
-      }
-
       var horizontalDragAccum by remember { mutableFloatStateOf(0f) }
 
       Box(
@@ -438,21 +376,21 @@ fun ReflowReaderContent(
                   ScannedOrNoisyBanner(
                     page = item.page,
                     isNoisyEmbedded = item.isNoisyEmbedded,
-                    isOcrRunning = ocrProgress != null,
-                    allScannedPagesCount = allNeedingOcr.size,
-                    onRunOcrPage = { onRunOcrForPage(item.page.pageNumber) },
-                    onRunOcrAll = { onRunOcrAllScanned(allNeedingOcr) },
                     onViewOriginal = { onViewOriginalPage(item.page.pageNumber) },
                   )
                 }
 
                 is ReflowDisplayItem.BlockItem -> {
+                  val isActiveMatch = activeSearchBlockId != null && activeSearchBlockId == item.block.id
                   ReflowBlockRenderer(
                     block = item.block,
                     preferences = preferences,
                     fontFamily = fontFamily,
                     textColor = readerText,
                     isNarrowViewport = isNarrowViewport,
+                    searchQuery = searchQuery,
+                    matchHighlightBg = if (isActiveMatch) highlightActiveBg else highlightBg,
+                    matchHighlightFg = if (isActiveMatch) highlightActiveFg else highlightFg,
                     onViewOriginalPage = onViewOriginalPage,
                   )
                   Spacer(Modifier.height(preferences.paragraphSpacingDp.dp))
@@ -511,7 +449,6 @@ fun ReflowReaderContent(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
               ) {
-
                 FilterChip(
                   selected = isTapPaged,
                   onClick = {
@@ -599,6 +536,40 @@ fun ReflowReaderContent(
 }
 
 @Composable
+private fun rememberHighlightedText(
+  text: String,
+  query: String,
+  highlightBg: Color,
+  highlightFg: Color,
+): AnnotatedString {
+  val trimmed = query.trim()
+  return remember(text, trimmed, highlightBg, highlightFg) {
+    if (trimmed.isEmpty()) {
+      AnnotatedString(text)
+    } else {
+      buildAnnotatedString {
+        append(text)
+        var startIdx = 0
+        while (startIdx < text.length) {
+          val found = text.indexOf(trimmed, startIndex = startIdx, ignoreCase = true)
+          if (found < 0) break
+          addStyle(
+            style = SpanStyle(
+              background = highlightBg,
+              color = highlightFg,
+              fontWeight = FontWeight.SemiBold,
+            ),
+            start = found,
+            end = (found + trimmed.length).coerceAtMost(text.length),
+          )
+          startIdx = found + trimmed.length.coerceAtLeast(1)
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun PageReferenceDivider(
   page: ReflowPage,
   totalPages: Int,
@@ -629,23 +600,14 @@ private fun PageReferenceDivider(
         )
 
         val badgeLabel = when (page.textSource) {
-          PageTextSource.OCR_GENERATED -> {
-            val pct = page.ocrConfidence?.let { " ${(it * 100).roundToInt()}%" } ?: ""
-            "OCR$pct"
-          }
           PageTextSource.SCANNED_IMAGE_ONLY -> "Scan Only"
-          PageTextSource.EMBEDDED_PDF -> when {
-            page.isScannedWithNoisyText -> "Scan + Noisy Text"
-            page.selectionDecision == TextLayerSelectionDecision.EMBEDDED_OCR_VERIFIED_KEPT -> "OCR Verified"
-            else -> "Embedded"
-          }
+          PageTextSource.EMBEDDED_PDF -> if (page.isScannedWithNoisyText) "Scan + Noisy Text" else "Embedded"
           PageTextSource.EMPTY -> "Empty"
         }
 
         Surface(
           shape = RoundedCornerShape(6.dp),
           color = when (page.textSource) {
-            PageTextSource.OCR_GENERATED -> MaterialTheme.colorScheme.secondaryContainer
             PageTextSource.SCANNED_IMAGE_ONLY -> MaterialTheme.colorScheme.errorContainer
             else -> textColor.copy(alpha = 0.08f)
           },
@@ -654,7 +616,6 @@ private fun PageReferenceDivider(
             text = badgeLabel,
             style = MaterialTheme.typography.labelSmall,
             color = when (page.textSource) {
-              PageTextSource.OCR_GENERATED -> MaterialTheme.colorScheme.onSecondaryContainer
               PageTextSource.SCANNED_IMAGE_ONLY -> MaterialTheme.colorScheme.onErrorContainer
               else -> textColor.copy(alpha = 0.78f)
             },
@@ -683,10 +644,6 @@ private fun PageReferenceDivider(
 private fun ScannedOrNoisyBanner(
   page: ReflowPage,
   isNoisyEmbedded: Boolean,
-  isOcrRunning: Boolean,
-  allScannedPagesCount: Int,
-  onRunOcrPage: () -> Unit,
-  onRunOcrAll: () -> Unit,
   onViewOriginal: () -> Unit,
 ) {
   Card(
@@ -730,36 +687,13 @@ private fun ScannedOrNoisyBanner(
         ),
         style = MaterialTheme.typography.bodySmall,
       )
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      OutlinedButton(
+        onClick = onViewOriginal,
+        modifier = Modifier
+          .minimumInteractiveComponentSize()
+          .testTag("scanned_view_original_${page.pageNumber}"),
       ) {
-        Button(
-          onClick = onRunOcrPage,
-          enabled = !isOcrRunning,
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .testTag("run_ocr_button_page_${page.pageNumber}"),
-        ) {
-          Icon(LoomIcons.DocumentScanner, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(6.dp))
-          Text(stringResource(if (isNoisyEmbedded) R.string.action_rerun_ocr else R.string.action_run_ocr))
-        }
-        if (allScannedPagesCount > 1) {
-          OutlinedButton(
-            onClick = onRunOcrAll,
-            enabled = !isOcrRunning,
-            modifier = Modifier.minimumInteractiveComponentSize(),
-          ) {
-            Text("OCR All ($allScannedPagesCount)")
-          }
-        }
-        TextButton(
-          onClick = onViewOriginal,
-          modifier = Modifier.minimumInteractiveComponentSize(),
-        ) {
-          Text(stringResource(R.string.action_view_original))
-        }
+        Text(stringResource(R.string.action_view_original))
       }
     }
   }
@@ -772,6 +706,9 @@ private fun ReflowBlockRenderer(
   fontFamily: FontFamily,
   textColor: Color,
   isNarrowViewport: Boolean,
+  searchQuery: String,
+  matchHighlightBg: Color,
+  matchHighlightFg: Color,
   onViewOriginalPage: (Int) -> Unit,
 ) {
   val baseSp = 16.5f * preferences.fontScale
@@ -787,7 +724,7 @@ private fun ReflowBlockRenderer(
       }
       val headingSp = (baseSp * headingMultiplier).sp
       Text(
-        text = block.text,
+        text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
         color = textColor,
         fontFamily = fontFamily,
         fontWeight = FontWeight.Bold,
@@ -803,7 +740,7 @@ private fun ReflowBlockRenderer(
 
     ReflowBlockType.Caption -> {
       Text(
-        text = block.text,
+        text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
         color = textColor.copy(alpha = 0.78f),
         fontFamily = fontFamily,
         fontStyle = FontStyle.Italic,
@@ -829,7 +766,7 @@ private fun ReflowBlockRenderer(
         )
         Spacer(Modifier.height(4.dp))
         Text(
-          text = block.text,
+          text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
           color = textColor.copy(alpha = 0.65f),
           fontFamily = fontFamily,
           fontSize = (baseSp * 0.82f).sp,
@@ -851,7 +788,7 @@ private fun ReflowBlockRenderer(
           .testTag("reflow_block_${block.id}"),
       ) {
         Text(
-          text = block.text,
+          text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
           color = MaterialTheme.colorScheme.primary,
           fontFamily = fontFamily,
           fontSize = baseSp.sp,
@@ -878,7 +815,7 @@ private fun ReflowBlockRenderer(
       ) {
         if (block.listItems.isEmpty()) {
           Text(
-            text = block.text,
+            text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
             color = textColor,
             fontFamily = fontFamily,
             fontSize = baseSp.sp,
@@ -902,7 +839,7 @@ private fun ReflowBlockRenderer(
                 modifier = Modifier.padding(end = 8.dp),
               )
               Text(
-                text = item.text,
+                text = rememberHighlightedText(item.text, searchQuery, matchHighlightBg, matchHighlightFg),
                 color = textColor,
                 fontFamily = fontFamily,
                 fontSize = baseSp.sp,
@@ -919,7 +856,7 @@ private fun ReflowBlockRenderer(
       val td = block.tableData
       if (td == null) {
         Text(
-          text = block.text,
+          text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
           color = textColor,
           fontFamily = fontFamily,
           fontSize = baseSp.sp,
@@ -935,6 +872,9 @@ private fun ReflowBlockRenderer(
           baseSp = baseSp * 0.90f,
           lineSpacingMultiplier = preferences.lineSpacingMultiplier,
           textColor = textColor,
+          searchQuery = searchQuery,
+          matchHighlightBg = matchHighlightBg,
+          matchHighlightFg = matchHighlightFg,
         )
       }
     }
@@ -952,7 +892,7 @@ private fun ReflowBlockRenderer(
     ReflowBlockType.Paragraph,
     ReflowBlockType.Unknown -> {
       Text(
-        text = block.text,
+        text = rememberHighlightedText(block.text, searchQuery, matchHighlightBg, matchHighlightFg),
         color = textColor,
         fontFamily = fontFamily,
         fontWeight = if (block.style.isBold) FontWeight.SemiBold else FontWeight.Normal,
@@ -1206,6 +1146,9 @@ private fun ReflowTableBlock(
   baseSp: Float,
   lineSpacingMultiplier: Float,
   textColor: Color,
+  searchQuery: String,
+  matchHighlightBg: Color,
+  matchHighlightFg: Color,
 ) {
   var stackedMode by remember(preferStacked) { mutableStateOf(preferStacked) }
   val lineHeightSp = (baseSp * lineSpacingMultiplier).sp
@@ -1284,7 +1227,7 @@ private fun ReflowTableBlock(
                     }
                     if (cellValue.isNotBlank()) {
                       Text(
-                        text = cellValue,
+                        text = rememberHighlightedText(cellValue, searchQuery, matchHighlightBg, matchHighlightFg),
                         color = textColor,
                         fontFamily = fontFamily,
                         fontSize = baseSp.sp,
@@ -1332,7 +1275,7 @@ private fun ReflowTableBlock(
                     }
                     if (cellText.isNotBlank() || cellImagePath.isNullOrBlank()) {
                       Text(
-                        text = cellText,
+                        text = rememberHighlightedText(cellText, searchQuery, matchHighlightBg, matchHighlightFg),
                         color = textColor,
                         fontFamily = fontFamily,
                         fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,

@@ -25,10 +25,17 @@ import com.example.ui.theme.ReaderTextSepia
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 private val Context.readingPrefsDataStore: DataStore<Preferences> by preferencesDataStore(
   name = "loom_pdf_reading_prefs",
 )
+
+enum class DocumentAccessStatus {
+  ACCESSIBLE,
+  PERMISSION_REVOKED,
+  MISSING,
+}
 
 enum class ReaderViewMode(val label: String) {
   ORIGINAL("Original PDF"),
@@ -122,8 +129,84 @@ data class ReflowReadingPreferences(
   val textColorArgb: Int = ReaderTextInk.toArgb(),
   val stackedTablesOnNarrow: Boolean = true,
 ) {
+  fun toJsonString(): String = JSONObject().apply {
+    put("readerViewMode", readerViewMode.name)
+    put("paginationMode", paginationMode.name)
+    put("originalScrollDirection", originalScrollDirection.name)
+    put("originalTwoColumnMode", originalTwoColumnMode)
+    put("fullScreenMode", fullScreenMode)
+    put("originalCropMode", originalCropMode.name)
+    put("autoCropLevel", autoCropLevel.name)
+    put("manualCropLeft", manualCropLeft.toDouble())
+    put("manualCropTop", manualCropTop.toDouble())
+    put("manualCropRight", manualCropRight.toDouble())
+    put("manualCropBottom", manualCropBottom.toDouble())
+    put("fontScale", fontScale.toDouble())
+    put("lineSpacingMultiplier", lineSpacingMultiplier.toDouble())
+    put("paragraphSpacingDp", paragraphSpacingDp.toDouble())
+    put("horizontalMarginDp", horizontalMarginDp.toDouble())
+    put("fontFamily", fontFamily.name)
+    put("themeMode", themeMode.name)
+    put("backgroundColorArgb", backgroundColorArgb)
+    put("textColorArgb", textColorArgb)
+    put("stackedTablesOnNarrow", stackedTablesOnNarrow)
+  }.toString()
+
   companion object {
     val FONT_PRESETS = listOf(0.8f, 1.0f, 1.25f, 1.5f, 1.75f)
+
+    fun fromJsonString(raw: String?): ReflowReadingPreferences? {
+      if (raw.isNullOrBlank()) return null
+      return runCatching {
+        val obj = JSONObject(raw)
+        val viewMode = when (obj.optString("readerViewMode")) {
+          ReaderViewMode.ORIGINAL.name -> ReaderViewMode.ORIGINAL
+          else -> ReaderViewMode.REFLOW
+        }
+        val mode = obj.optString("themeMode")
+          .let { runCatching { ReaderThemeMode.valueOf(it) }.getOrNull() }
+          ?: ReaderThemeMode.LIGHT
+        ReflowReadingPreferences(
+          reflowEnabled = viewMode != ReaderViewMode.ORIGINAL,
+          readerViewMode = viewMode,
+          paginationMode = runCatching {
+            ReaderPaginationMode.valueOf(obj.optString("paginationMode"))
+          }.getOrDefault(ReaderPaginationMode.CONTINUOUS_SCROLL),
+          originalScrollDirection = OriginalScrollDirection.fromPersisted(
+            obj.optString("originalScrollDirection"),
+          ),
+          originalTwoColumnMode = obj.optBoolean("originalTwoColumnMode", false),
+          fullScreenMode = obj.optBoolean("fullScreenMode", false),
+          originalCropMode = runCatching {
+            OriginalCropMode.valueOf(obj.optString("originalCropMode"))
+          }.getOrDefault(OriginalCropMode.NONE),
+          autoCropLevel = runCatching {
+            AutoCropLevel.valueOf(obj.optString("autoCropLevel"))
+          }.getOrDefault(AutoCropLevel.MEDIUM),
+          manualCropLeft = obj.optDouble("manualCropLeft", 0.06).toFloat().coerceIn(0f, 0.40f),
+          manualCropTop = obj.optDouble("manualCropTop", 0.06).toFloat().coerceIn(0f, 0.40f),
+          manualCropRight = obj.optDouble("manualCropRight", 0.06).toFloat().coerceIn(0f, 0.40f),
+          manualCropBottom = obj.optDouble("manualCropBottom", 0.06).toFloat().coerceIn(0f, 0.40f),
+          fontScale = obj.optDouble("fontScale", 1.0).toFloat().coerceIn(0.75f, 2.25f),
+          lineSpacingMultiplier = obj.optDouble("lineSpacingMultiplier", 1.5).toFloat().coerceIn(1.15f, 2.2f),
+          paragraphSpacingDp = obj.optDouble("paragraphSpacingDp", 14.0).toFloat().coerceIn(6f, 32f),
+          horizontalMarginDp = obj.optDouble("horizontalMarginDp", 20.0).toFloat().coerceIn(8f, 48f),
+          fontFamily = runCatching {
+            ReaderFontFamily.valueOf(obj.optString("fontFamily"))
+          }.getOrDefault(ReaderFontFamily.NEWSREADER),
+          themeMode = mode,
+          backgroundColorArgb = obj.optInt(
+            "backgroundColorArgb",
+            if (mode == ReaderThemeMode.DARK) ReaderBgSlateDark.toArgb() else ReaderBgPaper.toArgb(),
+          ),
+          textColorArgb = obj.optInt(
+            "textColorArgb",
+            if (mode == ReaderThemeMode.DARK) ReaderTextLight.toArgb() else ReaderTextInk.toArgb(),
+          ),
+          stackedTablesOnNarrow = obj.optBoolean("stackedTablesOnNarrow", true),
+        )
+      }.getOrNull()
+    }
   }
 }
 
@@ -142,11 +225,23 @@ data class DocumentReadingPosition(
 data class RecentDocumentRecord(
   val documentId: String,
   val displayName: String,
-  val filePath: String,
-  val pageCount: Int,
-  val lastPage: Int,
-  val lastOpenedMs: Long,
-  val isDebugAsset: Boolean = false,
+  val contentUri: String? = null,
+  val filePath: String = "",
+  val sizeBytes: Long? = null,
+  val lastModifiedMs: Long? = null,
+  val mimeType: String? = null,
+  val addedAtMs: Long = 0L,
+  val pageCount: Int = 1,
+  val lastPage: Int = 1,
+  val lastBlockId: String? = null,
+  val lastCharOffset: Int = 0,
+  val scrollItemIndex: Int = 0,
+  val scrollItemOffsetPx: Int = 0,
+  val lastViewMode: ReaderViewMode = ReaderViewMode.REFLOW,
+  val lastOpenedMs: Long = 0L,
+  val accessStatus: DocumentAccessStatus = DocumentAccessStatus.ACCESSIBLE,
+  val cacheFingerprint: String = "",
+  val perDocPreferences: ReflowReadingPreferences? = null,
 )
 
 class ReadingPreferencesRepository(private val context: Context) {
@@ -226,13 +321,13 @@ class ReadingPreferencesRepository(private val context: Context) {
     )
   }
 
-  val recentDocumentsFlow: Flow<List<RecentDocumentRecord>> = context.readingPrefsDataStore.data.map { prefs ->
-    parseRecentDocs(prefs[Keys.RECENT_DOCS].orEmpty())
-  }
-
   suspend fun updatePreferences(transform: (ReflowReadingPreferences) -> ReflowReadingPreferences) {
     val current = preferencesFlow.first()
     val updated = transform(current)
+    writePreferences(updated)
+  }
+
+  suspend fun writePreferences(updated: ReflowReadingPreferences) {
     context.readingPrefsDataStore.edit { prefs ->
       prefs[Keys.REFLOW_ENABLED] = updated.readerViewMode != ReaderViewMode.ORIGINAL
       prefs[Keys.READER_VIEW_MODE] = updated.readerViewMode.name
@@ -306,52 +401,36 @@ class ReadingPreferencesRepository(private val context: Context) {
     )
   }
 
-  suspend fun recordRecentDocument(record: RecentDocumentRecord) {
-    context.readingPrefsDataStore.edit { prefs ->
-      val existing = parseRecentDocs(prefs[Keys.RECENT_DOCS].orEmpty())
-        .filterNot { it.documentId == record.documentId }
-      val updated = (listOf(record) + existing).take(10)
-      prefs[Keys.RECENT_DOCS] = encodeRecentDocs(updated)
-    }
-  }
-
-  suspend fun removeRecentDocument(documentId: String) {
-    context.readingPrefsDataStore.edit { prefs ->
-      val updated = parseRecentDocs(prefs[Keys.RECENT_DOCS].orEmpty())
-        .filterNot { it.documentId == documentId }
-      prefs[Keys.RECENT_DOCS] = encodeRecentDocs(updated)
-      prefs.remove(Keys.docPosKey(documentId))
-    }
-  }
-
-  private fun encodeRecentDocs(records: List<RecentDocumentRecord>): String {
-    return records.joinToString("\n") { rec ->
-      listOf(
-        rec.documentId,
-        rec.displayName.replace("\t", " ").replace("\n", " "),
-        rec.filePath.replace("\t", " ").replace("\n", " "),
-        rec.pageCount.toString(),
-        rec.lastPage.toString(),
-        rec.lastOpenedMs.toString(),
-        rec.isDebugAsset.toString(),
-      ).joinToString("\t")
-    }
-  }
-
-  private fun parseRecentDocs(raw: String): List<RecentDocumentRecord> {
+  suspend fun drainLegacyRecentDocuments(): List<RecentDocumentRecord> {
+    val prefs = context.readingPrefsDataStore.data.first()
+    val raw = prefs[Keys.RECENT_DOCS].orEmpty()
     if (raw.isBlank()) return emptyList()
-    return raw.lines().mapNotNull { line ->
+    val records = raw.lines().mapNotNull { line ->
       val p = line.split("\t")
       if (p.size < 7) null
-      else RecentDocumentRecord(
-        documentId = p[0],
-        displayName = p[1],
-        filePath = p[2],
-        pageCount = p[3].toIntOrNull() ?: 1,
-        lastPage = p[4].toIntOrNull() ?: 1,
-        lastOpenedMs = p[5].toLongOrNull() ?: 0L,
-        isDebugAsset = p[6].toBooleanStrictOrNull() ?: false,
-      )
+      else {
+        val docId = p[0]
+        val pos = loadDocumentPosition(docId)
+        val pathOrUri = p[2]
+        val isUri = pathOrUri.startsWith("content://")
+        RecentDocumentRecord(
+          documentId = docId,
+          displayName = p[1],
+          contentUri = if (isUri) pathOrUri else null,
+          filePath = if (isUri) "" else pathOrUri,
+          addedAtMs = p[5].toLongOrNull() ?: 0L,
+          pageCount = p[3].toIntOrNull()?.coerceAtLeast(1) ?: 1,
+          lastPage = pos?.pageNumber ?: (p[4].toIntOrNull()?.coerceAtLeast(1) ?: 1),
+          lastBlockId = pos?.blockId,
+          lastCharOffset = pos?.charOffset ?: 0,
+          scrollItemIndex = pos?.scrollItemIndex ?: 0,
+          scrollItemOffsetPx = pos?.scrollItemOffsetPx ?: 0,
+          lastViewMode = pos?.viewMode ?: ReaderViewMode.REFLOW,
+          lastOpenedMs = p[5].toLongOrNull() ?: 0L,
+        )
+      }
     }
+    context.readingPrefsDataStore.edit { it.remove(Keys.RECENT_DOCS) }
+    return records
   }
 }

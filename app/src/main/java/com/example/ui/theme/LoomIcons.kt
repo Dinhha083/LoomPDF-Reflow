@@ -252,17 +252,43 @@ object LoomIcons {
     }
   }
 
-  val DocumentScanner: ImageVector by lazy {
-    icon("DocumentScanner") {
+  val Search: ImageVector by lazy {
+    icon("Search") {
       solidPath(this) {
-        moveTo(7f, 3f); horizontalLineTo(4f); verticalLineToRelative(3f); horizontalLineTo(2f); verticalLineTo(1f); horizontalLineToRelative(5f); verticalLineToRelative(2f); close()
-        moveTo(22f, 6f); verticalLineTo(1f); horizontalLineToRelative(-5f); verticalLineToRelative(2f); horizontalLineToRelative(3f); verticalLineToRelative(3f); horizontalLineToRelative(2f); close()
-        moveTo(7f, 21f); horizontalLineTo(4f); verticalLineToRelative(-3f); horizontalLineTo(2f); verticalLineToRelative(5f); horizontalLineToRelative(5f); verticalLineToRelative(-2f); close()
-        moveTo(20f, 18f); verticalLineToRelative(3f); horizontalLineToRelative(-3f); verticalLineToRelative(2f); horizontalLineToRelative(5f); verticalLineToRelative(-5f); horizontalLineToRelative(-2f); close()
-        moveTo(19f, 18f); curveToRelative(0f, 1.1f, -0.9f, 2f, -2f, 2f); horizontalLineTo(7f); curveToRelative(-1.1f, 0f, -2f, -0.9f, -2f, -2f); verticalLineTo(6f); curveToRelative(0f, -1.1f, 0.9f, -2f, 2f, -2f); horizontalLineToRelative(10f); curveToRelative(1.1f, 0f, 2f, 0.9f, 2f, 2f); verticalLineToRelative(12f); close()
-        moveTo(15f, 8f); horizontalLineTo(9f); verticalLineToRelative(2f); horizontalLineToRelative(6f); verticalLineTo(8f); close()
-        moveTo(15f, 11f); horizontalLineTo(9f); verticalLineToRelative(2f); horizontalLineToRelative(6f); verticalLineToRelative(-2f); close()
-        moveTo(15f, 14f); horizontalLineTo(9f); verticalLineToRelative(2f); horizontalLineToRelative(6f); verticalLineToRelative(-2f); close()
+        moveTo(15.5f, 14f); horizontalLineToRelative(-0.79f); lineToRelative(-0.28f, -0.27f)
+        curveTo(15.41f, 12.59f, 16f, 11.11f, 16f, 9.5f)
+        curveTo(16f, 5.91f, 13.09f, 3f, 9.5f, 3f); reflectiveCurveTo(3f, 5.91f, 3f, 9.5f); reflectiveCurveTo(5.91f, 16f, 9.5f, 16f)
+        curveToRelative(1.61f, 0f, 3.09f, -0.59f, 4.23f, -1.57f); lineToRelative(0.27f, 0.28f); verticalLineToRelative(0.79f)
+        lineToRelative(5f, 4.99f); lineTo(20.49f, 19f); lineToRelative(-4.99f, -5f); close()
+        moveTo(9.5f, 14f); curveTo(7.01f, 14f, 5f, 11.99f, 5f, 9.5f); reflectiveCurveTo(7.01f, 5f, 9.5f, 5f); reflectiveCurveTo(14f, 7.01f, 14f, 9.5f); reflectiveCurveTo(11.99f, 14f, 9.5f, 14f); close()
+      }
+    }
+  }
+
+  val KeyboardArrowUp: ImageVector by lazy {
+    icon("KeyboardArrowUp") {
+      solidPath(this) {
+        moveTo(7.41f, 15.41f); lineTo(12f, 10.83f); lineToRelative(4.59f, 4.58f); lineTo(18f, 14f); lineToRelative(-6f, -6f); lineToRelative(-6f, 6f); close()
+      }
+    }
+  }
+
+  val KeyboardArrowDown: ImageVector by lazy {
+    icon("KeyboardArrowDown") {
+      solidPath(this) {
+        moveTo(7.41f, 8.59f); lineTo(12f, 13.17f); lineToRelative(4.59f, -4.58f); lineTo(18f, 10f); lineToRelative(-6f, 6f); lineToRelative(-6f, -6f); close()
+      }
+    }
+  }
+
+  val Refresh: ImageVector by lazy {
+    icon("Refresh") {
+      solidPath(this) {
+        moveTo(17.65f, 6.35f); curveTo(16.2f, 4.9f, 14.21f, 4f, 12f, 4f); curveToRelative(-4.42f, 0f, -7.99f, 3.58f, -7.99f, 8f)
+        reflectiveCurveToRelative(3.57f, 8f, 7.99f, 8f); curveToRelative(3.73f, 0f, 6.84f, -2.55f, 7.73f, -6f); horizontalLineToRelative(-2.08f)
+        curveToRelative(-0.82f, 2.33f, -3.04f, 4f, -5.65f, 4f); curveToRelative(-3.31f, 0f, -6f, -2.69f, -6f, -6f)
+        reflectiveCurveToRelative(2.69f, -6f, 6f, -6f); curveToRelative(1.66f, 0f, 3.14f, 0.69f, 4.22f, 1.78f); lineTo(13f, 11f)
+        horizontalLineToRelative(7f); verticalLineTo(4f); lineToRelative(-2.35f, 2.35f); close()
       }
     }
   }
