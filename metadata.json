@@ -1,0 +1,6 @@
+{
+  "name": "Loom PDF",
+  "description": "PDF reader with genuine responsive text reflow, Vietnamese Unicode & layout analysis, scanned page OCR, and reference validation suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

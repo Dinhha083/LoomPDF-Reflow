@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Document page silhouette -->
+    <path
+        android:fillColor="#FFFBF8F1"
+        android:pathData="M34,26 L62,26 L74,38 L74,78 C74,80.2 72.2,82 70,82 L34,82 C31.8,82 30,80.2 30,78 L30,30 C30,27.8 31.8,26 34,26 Z" />
+    <!-- Folded corner accent -->
+    <path
+        android:fillColor="#FFD96B43"
+        android:pathData="M62,26 L62,36 C62,37.1 62.9,38 64,38 L74,38 Z" />
+    <!-- Flowing reflow text bars -->
+    <path
+        android:fillColor="#FFD96B43"
+        android:pathData="M38,44 L58,44 C59.1,44 60,44.9 60,46 C60,47.1 59.1,48 58,48 L38,48 C36.9,48 36,47.1 36,46 C36,44.9 36.9,44 38,44 Z" />
+    <path
+        android:fillColor="#FF182230"
+        android:pathData="M38,54 L66,54 C67.1,54 68,54.9 68,56 C68,57.1 67.1,58 66,58 L38,58 C36.9,58 36,57.1 36,56 C36,54.9 36.9,54 38,54 Z" />
+    <path
+        android:fillColor="#FF182230"
+        android:pathData="M38,63 L62,63 C63.1,63 64,63.9 64,65 C64,66.1 63.1,67 62,67 L38,67 C36.9,67 36,66.1 36,65 C36,63.9 36.9,63 38,63 Z" />
+    <path
+        android:fillColor="#FFD96B43"
+        android:pathData="M38,72 L52,72 C53.1,72 54,72.9 54,74 C54,75.1 53.1,76 52,76 L38,76 C36.9,76 36,75.1 36,74 C36,72.9 36.9,72 38,72 Z" />
+</vector>
